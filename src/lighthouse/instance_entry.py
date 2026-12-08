@@ -8,8 +8,10 @@ import sys
 
 from . import terminal as base_terminal
 from . import terminal_entry
+from .cli import CLIError
 from .codex_engine.terminal import main as code_engine_main
 from .config import Settings
+from .database_setup import DatabaseSetupError, install_database
 from .instances import (
     InstanceError,
     create_instance,
@@ -52,6 +54,20 @@ def _warehouse_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("status", help="show local federation configuration")
     subparsers.add_parser("disconnect", help="remove the local device credential")
     return parser
+
+
+def _database(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="lh database", description="Check or enable optional PostgreSQL")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("status", help="show the active storage backend and available options")
+    install = subparsers.add_parser("install", help="enable PostgreSQL on the default Windows installation")
+    install.add_argument("--external", action="store_true", help="use the existing server in LIGHTHOUSE_DATABASE_URL")
+    args = parser.parse_args(argv)
+    if args.command == "install":
+        print("Preparing optional PostgreSQL. This may take a few minutes.", file=sys.stderr)
+        return _print_json(install_database(external=args.external))
+    _, config = base_terminal._config()
+    return _print_json(base_terminal._client(config).request("GET", "/v1/admin/database"))
 
 
 def _activate(config_path: Path) -> None:
@@ -111,6 +127,8 @@ def _warehouse(argv: list[str]) -> int:
 def _attach(name: str, remaining: list[str]) -> int:
     config = instance_config(name, start_if_needed=True)
     _activate(config)
+    if remaining[:1] == ["database"]:
+        return _database(remaining[1:])
     return terminal_entry.main(remaining)
 
 
@@ -131,6 +149,11 @@ Code Engine:
   lh code run "TASK"                            run one Codex-compatible coding turn
   lh code interactive                           open the coding REPL
   lh code evaluate FIXTURE.json                 inspect the evaluation matrix
+
+Database:
+  lh database status                            show the active storage backend
+  lh database install                           enable private PostgreSQL on Windows
+  lh database install --external                enable an existing PostgreSQL server on Windows
 
 Warehouse Federation:
   lh warehouse pair ORIGIN CODE [--workspace ID] [--label NAME]
@@ -157,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
             return _new(argv[1:])
         if first == "code":
             return code_engine_main(argv[1:])
+        if first == "database":
+            return _database(argv[1:])
         if first == "warehouse":
             return _warehouse(argv[1:])
         if first in {"instances", "instance-list"}:
@@ -176,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
             record = start_instance(argv[1])
             return _print_json({"instance": record.public()})
         return terminal_entry.main(argv)
-    except (InstanceError, WarehouseFederationError) as exc:
+    except (DatabaseSetupError, CLIError, InstanceError, WarehouseFederationError) as exc:
         base_terminal.SwissTerminal().error(str(exc))
         return 2
 

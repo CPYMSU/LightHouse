@@ -255,7 +255,7 @@ def run_task(
         ),
         tone="cyan",
     )
-    with ui.busy("BRAIN / START DURABLE RUN"):
+    with ui.busy("BRAIN / START RUN"):
         snapshot = client.request(
             "POST",
             "/v1/agent/runs",
@@ -308,7 +308,11 @@ def _show_tokens(client, config: dict[str, Any], ui: ObservatoryTerminal) -> Non
         ui.notice("TOKENS", "No Run has been started in this terminal yet.", tone="cyan")
         return
     with ui.busy("TOKEN RECEIPTS / LOAD"):
-        payload = client.request("GET", f"/v1/agent/runs/{run_id}/usage")
+        try:
+            payload = client.request("GET", f"/v1/agent/runs/{run_id}/usage")
+        except legacy.CLIError as exc:
+            ui.error(str(exc))
+            return
     ui.tokens(payload)
 
 
@@ -345,6 +349,8 @@ def interactive() -> int:
         base.ensure_workspace(client, config, current_project)
     durable._scan_memory(client, config, ui)
     base._redraw(ui, config)
+    if config.get("active_database_mode") == "basic":
+        ui.notice("BASIC MODE", "Runs are temporary. Open /database for PostgreSQL status and setup.", tone="cyan")
     _auto_command("status", config=config, ui=ui)
     _observe_command("status", config=config, ui=ui)
     _intensity_command("status", config=config, ui=ui)
@@ -375,6 +381,7 @@ def interactive() -> int:
                 "/steer <direction> — redirect the latest active Run\n"
                 "/auto on|off — offer or hide Run-wide Auto at action time\n"
                 "/agents — show Agent count, roles, progress and Bus advice\n"
+                "/database — show PostgreSQL status and setup\n"
                 "/tokens — show Run and conversation Token receipts",
                 tone="cyan",
             )
@@ -438,6 +445,12 @@ def interactive() -> int:
             base._redraw(ui, config)
         elif line == "/doctor":
             base.doctor(ui=ui)
+        elif line == "/database":
+            try:
+                database = client.request("GET", "/v1/admin/database")
+                ui.notice(f"DATABASE / {database['state'].upper()}", database["next_step"], tone="cyan")
+            except legacy.CLIError as exc:
+                ui.error(str(exc))
         elif line == "/login":
             base.login(ui=ui)
             _path, config = base._config()

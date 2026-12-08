@@ -2,15 +2,16 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Prepare', 'Finalize', 'Validate')]
-    [string]$Stage = 'Prepare'
+    [string]$Stage = 'Prepare',
+    [ValidateSet('Auto', 'Managed', 'External')]
+    [string]$Mode = 'Auto',
+    [string]$ConfigPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$TaskName = 'LightHouse'
-$ApiPort = 8787
 $DefaultPrivatePort = 55432
 $PostgresPackageId = 'PostgreSQL.PostgreSQL.16'
 
@@ -57,16 +58,32 @@ function Protect-CurrentUserFile([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     & icacls.exe $Path /inheritance:r /grant:r "${identity}:(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "failed to protect the database configuration file $Path" }
 }
 
 function Save-Config([string]$Path, [hashtable]$Config) {
     $parent = Split-Path -Parent $Path
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    Write-Utf8NoBom $Path (($Config | ConvertTo-Json -Depth 20) + "`n")
-    Protect-CurrentUserFile $Path
+    $temporary = Join-Path $parent ('.database-config-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType File -Path $temporary | Out-Null
+        Protect-CurrentUserFile $temporary
+        Write-Utf8NoBom $temporary (($Config | ConvertTo-Json -Depth 20) + "`n")
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            Protect-CurrentUserFile $Path
+            [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($temporary, $Path)
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-ExternalDatabaseUrl([hashtable]$Config) {
+    if ($Mode -eq 'Managed') { return '' }
     $environmentValue = [string]$env:LIGHTHOUSE_DATABASE_URL
     if ($environmentValue) {
         $environmentValue = $environmentValue.Trim()
@@ -75,6 +92,7 @@ function Get-ExternalDatabaseUrl([hashtable]$Config) {
         }
         return $environmentValue
     }
+    if ($Mode -eq 'External') { Fail 'set LIGHTHOUSE_DATABASE_URL to the chosen PostgreSQL connection URL' }
 
     $managed = $Config.ContainsKey('database_managed') -and [bool]$Config['database_managed']
     if (-not $managed -and $Config.ContainsKey('database_url')) {
@@ -244,7 +262,7 @@ function Invoke-WingetPostgresInstall([bool]$Force) {
     )
     if ($Force) { $wingetArguments += '--force' }
 
-    & winget.exe @wingetArguments
+    & winget.exe @wingetArguments | Out-Host
     return $LASTEXITCODE
 }
 
@@ -257,7 +275,7 @@ function Repair-Postgres16 {
     if ($repairHelp) {
         & winget.exe repair $PostgresPackageId --exact `
             --accept-package-agreements --accept-source-agreements `
-            --disable-interactivity --force
+            --disable-interactivity --force | Out-Host
         if ($LASTEXITCODE -eq 0) {
             if (Wait-Postgres16 180) { return $true }
         }
@@ -325,13 +343,18 @@ function Start-PrivatePostgres(
     [string]$LogFile,
     [int]$Port
 ) {
+    # Windows PowerShell 5.1 can turn native stderr into a terminating error.
+    $ErrorActionPreference = 'Continue'
     $pgCtl = Join-Path $PostgresBin 'pg_ctl.exe'
     $pgIsReady = Join-Path $PostgresBin 'pg_isready.exe'
     & $pgCtl status -D $DataDir *> $null
     if ($LASTEXITCODE -ne 0) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogFile) | Out-Null
         & $pgCtl start -D $DataDir -l $LogFile -o "-h 127.0.0.1 -p $Port" -w
-        if ($LASTEXITCODE -ne 0) { Fail 'failed to start the private LightHouse PostgreSQL cluster' }
+        if ($LASTEXITCODE -ne 0) {
+            & $pgCtl status -D $DataDir *> $null
+            if ($LASTEXITCODE -ne 0) { Fail 'failed to start the private LightHouse PostgreSQL cluster' }
+        }
     }
     for ($i = 0; $i -lt 60; $i++) {
         if (Test-PostgresReady $pgIsReady $Port) { return }
@@ -340,81 +363,142 @@ function Start-PrivatePostgres(
     Fail "private LightHouse PostgreSQL did not become ready on 127.0.0.1:$Port"
 }
 
+function Read-ManagedDatabaseFields([hashtable]$Config) {
+    return @{
+        database_url = $Config['database_url']
+        database_managed = $true
+        database_port = $Config['database_port']
+        postgres_bin = $Config['postgres_bin']
+        postgres_data_dir = $Config['postgres_data_dir']
+    }
+}
+
 function Prepare-PrivateDatabase {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         Fail 'the private Windows database bootstrap supports Windows only'
     }
 
     $installRoot = Get-InstallRoot
-    $configFile = Join-Path $installRoot 'config.json'
-    $logDir = Join-Path $installRoot 'logs'
+    $configFile = if ($ConfigPath) { [IO.Path]::GetFullPath($ConfigPath) } else { Join-Path $installRoot 'config.json' }
     $postgresRoot = Join-Path $installRoot 'postgres'
-    $dataDir = Join-Path $postgresRoot 'data'
-    $postgresLog = Join-Path $logDir 'postgres.log'
-    New-Item -ItemType Directory -Force -Path $installRoot, $logDir, $postgresRoot | Out-Null
+    New-Item -ItemType Directory -Force -Path $postgresRoot | Out-Null
 
-    $config = Read-JsonConfig $configFile
+    $lockPath = Join-Path $postgresRoot 'provision.lock'
+    try {
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'Write', 'None')
+    }
+    catch {
+        Fail 'another database setup is running, or the private database directory is not writable'
+    }
+    try {
+        Invoke-DatabasePreparation $configFile $postgresRoot (Join-Path $installRoot 'logs\postgres.log')
+    }
+    finally {
+        $lock.Dispose()
+    }
+}
+
+function Invoke-DatabasePreparation([string]$ConfigFile, [string]$PostgresRoot, [string]$PostgresLog) {
+    $config = Read-JsonConfig $ConfigFile
+    $managedConfigFile = Join-Path $PostgresRoot 'managed.json'
+    $managed = [bool]$config['database_managed']
     $externalDatabaseUrl = Get-ExternalDatabaseUrl $config
     if ($externalDatabaseUrl) {
+        if ($managed) {
+            $previousPrivateConfig = Read-ManagedDatabaseFields $config
+            $previousPrivateConfig['database_initialized'] = $true
+            Save-Config $managedConfigFile $previousPrivateConfig
+        }
         $config['database_url'] = $externalDatabaseUrl
         $config['database_managed'] = $false
-        foreach ($key in @('database_port', 'postgres_bin', 'postgres_data_dir')) {
-            if ($config.ContainsKey($key)) { $config.Remove($key) }
-        }
-        Save-Config $configFile $config
+        foreach ($key in @('database_port', 'postgres_bin', 'postgres_data_dir')) { $config.Remove($key) }
+        Save-Config $ConfigFile $config
         Write-Step 'Using LIGHTHOUSE_DATABASE_URL or the existing explicitly configured PostgreSQL database'
         return
     }
 
-    $managed = $config.ContainsKey('database_managed') -and [bool]$config['database_managed']
-    $postgresBin = Ensure-Postgres16
-    $runtime = Get-PostgresRuntimeReport $postgresBin
-    if (-not $runtime.Valid) {
-        Fail "PostgreSQL 16 runtime validation failed: $(@($runtime.Missing) -join '; ')"
+    $privateConfig = if ($managed) { Read-ManagedDatabaseFields $config } else { Read-JsonConfig $managedConfigFile }
+    $dataDir = if ($privateConfig['postgres_data_dir']) { [string]$privateConfig['postgres_data_dir'] } else { Join-Path $PostgresRoot 'data' }
+    $initialized = Test-Path -LiteralPath (Join-Path $dataDir 'PG_VERSION') -PathType Leaf
+    if (-not $initialized -and ($managed -or $privateConfig['database_initialized'])) {
+        Fail 'the configured private data directory is missing. Restore the data directory and retry'
+    }
+    if ($initialized -and -not $privateConfig['database_url']) {
+        Fail 'the private data directory already exists. Restore its original LightHouse database configuration and retry'
+    }
+    if (-not $initialized -and @(Get-ChildItem -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue).Count) {
+        Fail "the private data directory is not empty: $dataDir"
     }
 
-    $pgIsReady = Join-Path $postgresBin 'pg_isready.exe'
-    $initdb = Join-Path $postgresBin 'initdb.exe'
-    $psql = Join-Path $postgresBin 'psql.exe'
-    $createdb = Join-Path $postgresBin 'createdb.exe'
-
-    if ($managed) {
-        if (-not (Test-Path -LiteralPath (Join-Path $dataDir 'PG_VERSION') -PathType Leaf)) {
-            Fail 'config.json declares a managed database but the private data directory is missing'
+    $postgresBin = [string]$privateConfig['postgres_bin']
+    if (-not $postgresBin -or -not (Test-Postgres16 $postgresBin)) {
+        $postgresBin = Ensure-Postgres16
+    }
+    $port = if ($initialized -and $privateConfig['database_port']) { [int]$privateConfig['database_port'] } else { Find-PrivatePort }
+    if ($privateConfig['database_url']) {
+        # Private clusters provisioned by LightHouse use generated hexadecimal credentials.
+        $storedUrl = $null
+        if (-not [Uri]::TryCreate([string]$privateConfig['database_url'], [UriKind]::Absolute, [ref]$storedUrl) -or
+            $storedUrl.Scheme -ne 'postgresql' -or $storedUrl.Host -ne '127.0.0.1' -or
+            $storedUrl.AbsolutePath -ne '/lighthouse' -or $storedUrl.Query -or $storedUrl.Fragment) {
+            Fail 'the configured private PostgreSQL connection URL is invalid'
         }
-        $port = if ($config.ContainsKey('database_port')) { [int]$config['database_port'] } else { $DefaultPrivatePort }
-        Start-PrivatePostgres $postgresBin $dataDir $postgresLog $port
-        Write-Step "Private LightHouse Database Kernel ready on 127.0.0.1:$port"
-        return
+        $credentials = [UriBuilder]::new($storedUrl)
+        $databasePassword = $credentials.Password
+        if ($credentials.UserName -cne 'lighthouse' -or $databasePassword -cnotmatch '^[0-9a-f]{32}$') {
+            Fail 'the configured private PostgreSQL credentials are invalid'
+        }
+    }
+    else {
+        $databasePassword = [guid]::NewGuid().ToString('N')
+    }
+    $privateUrl = [UriBuilder]::new('postgresql', '127.0.0.1', $port, '/lighthouse')
+    $privateUrl.UserName = 'lighthouse'
+    $privateUrl.Password = $databasePassword
+    $privateConfig['database_url'] = $privateUrl.Uri.AbsoluteUri
+    $privateConfig['database_managed'] = $true
+    $privateConfig['database_port'] = $port
+    $privateConfig['postgres_bin'] = $postgresBin
+    $privateConfig['postgres_data_dir'] = $dataDir
+    $privateConfig['database_initialized'] = $initialized
+    Save-Config $managedConfigFile $privateConfig
+
+    if (-not $initialized) {
+        Initialize-PrivatePostgres $postgresBin $dataDir $PostgresRoot $databasePassword $port
+        $privateConfig['database_initialized'] = $true
+        Save-Config $managedConfigFile $privateConfig
     }
 
-    if (Test-Path -LiteralPath (Join-Path $dataDir 'PG_VERSION') -PathType Leaf) {
-        Fail 'a private PostgreSQL data directory exists without its LightHouse database configuration; restore config.json or remove the orphaned private data directory'
+    Start-PrivatePostgres $postgresBin $dataDir $PostgresLog $port
+    Initialize-LightHouseDatabase $postgresBin $databasePassword $port
+    foreach ($entry in (Read-ManagedDatabaseFields $privateConfig).GetEnumerator()) {
+        $config[$entry.Key] = $entry.Value
     }
+    Save-Config $ConfigFile $config
+    Write-Step "Private LightHouse Database Kernel ready on 127.0.0.1:$port"
+}
 
-    if (Test-Path -LiteralPath $dataDir) {
-        Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    $port = Find-PrivatePort
-    $databasePassword = [guid]::NewGuid().ToString('N')
-    $passwordFile = Join-Path $postgresRoot '.init-password'
-    Write-Utf8NoBom $passwordFile ($databasePassword + "`n")
-    Protect-CurrentUserFile $passwordFile
-
-    Write-Step "Initializing the private LightHouse Database Kernel on 127.0.0.1:$port"
+function Initialize-PrivatePostgres(
+    [string]$PostgresBin,
+    [string]$DataDir,
+    [string]$PostgresRoot,
+    [string]$DatabasePassword,
+    [int]$Port
+) {
+    $ErrorActionPreference = 'Continue'
+    $passwordFile = Join-Path $PostgresRoot ('.init-password-{0}' -f [guid]::NewGuid().ToString('N'))
     $previousPath = $env:PATH
-    $env:PATH = "$postgresBin;$previousPath"
     try {
-        & $initdb -D $dataDir -U lighthouse "--pwfile=$passwordFile" `
+        New-Item -ItemType File -Path $passwordFile -ErrorAction Stop | Out-Null
+        Protect-CurrentUserFile $passwordFile
+        Write-Utf8NoBom $passwordFile ($DatabasePassword + "`n")
+        $env:PATH = "$PostgresBin;$previousPath"
+        $initdb = Join-Path $PostgresBin 'initdb.exe'
+        Write-Step "Initializing the private LightHouse Database Kernel on 127.0.0.1:$Port"
+        & $initdb -D $DataDir -U lighthouse "--pwfile=$passwordFile" `
             --auth-local=scram-sha-256 --auth-host=scram-sha-256 `
             --encoding=UTF8 --locale=C
         if ($LASTEXITCODE -ne 0) {
-            Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
-            $afterFailure = Get-PostgresRuntimeReport $postgresBin
-            if (-not $afterFailure.Valid) {
-                Fail "initdb detected an incomplete PostgreSQL runtime: $(@($afterFailure.Missing) -join '; ')"
-            }
             Fail 'initdb failed for the private LightHouse database cluster; inspect the preceding PostgreSQL diagnostic'
         }
     }
@@ -422,92 +506,26 @@ function Prepare-PrivateDatabase {
         $env:PATH = $previousPath
         Remove-Item -LiteralPath $passwordFile -Force -ErrorAction SilentlyContinue
     }
+}
 
-    Start-PrivatePostgres $postgresBin $dataDir $postgresLog $port
-
-    $env:PGPASSWORD = $databasePassword
+function Initialize-LightHouseDatabase([string]$PostgresBin, [string]$DatabasePassword, [int]$Port) {
+    $ErrorActionPreference = 'Continue'
+    $psql = Join-Path $PostgresBin 'psql.exe'
+    $createdb = Join-Path $PostgresBin 'createdb.exe'
+    $previousPassword = $env:PGPASSWORD
+    $env:PGPASSWORD = $DatabasePassword
     try {
-        $exists = (& $psql -h 127.0.0.1 -p $port -U lighthouse -d postgres -tAc `
+        $exists = (& $psql -w -h 127.0.0.1 -p $Port -U lighthouse -d postgres -tAc `
             "SELECT 1 FROM pg_database WHERE datname='lighthouse'" | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { Fail 'failed to inspect the private LightHouse PostgreSQL cluster' }
+        if ($LASTEXITCODE -ne 0) { Fail 'failed to connect to the private LightHouse PostgreSQL cluster' }
         if ($exists -ne '1') {
-            & $createdb -h 127.0.0.1 -p $port -U lighthouse -O lighthouse lighthouse
+            & $createdb -w -h 127.0.0.1 -p $Port -U lighthouse -O lighthouse lighthouse
             if ($LASTEXITCODE -ne 0) { Fail 'failed to create the private lighthouse database' }
         }
     }
     finally {
-        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        $env:PGPASSWORD = $previousPassword
     }
-
-    $config['database_url'] = "postgresql://lighthouse:$databasePassword@127.0.0.1:$port/lighthouse"
-    $config['database_managed'] = $true
-    $config['database_port'] = $port
-    $config['postgres_bin'] = $postgresBin
-    $config['postgres_data_dir'] = $dataDir
-    Save-Config $configFile $config
-
-    Write-Step 'Private LightHouse Database Kernel initialized; no existing PostgreSQL password was required'
-}
-
-function Finalize-PrivateDatabaseService {
-    $installRoot = Get-InstallRoot
-    $configFile = Join-Path $installRoot 'config.json'
-    $config = Read-JsonConfig $configFile
-    if (-not ($config.ContainsKey('database_managed') -and [bool]$config['database_managed'])) { return }
-
-    $postgresBin = [string]$config['postgres_bin']
-    $dataDir = [string]$config['postgres_data_dir']
-    $port = [int]$config['database_port']
-    $appDir = Join-Path $installRoot 'app'
-    $venvPython = Join-Path $installRoot 'venv\Scripts\python.exe'
-    $logDir = Join-Path $installRoot 'logs'
-    $serverScript = Join-Path $installRoot 'start-server.ps1'
-    $pgCtl = Join-Path $postgresBin 'pg_ctl.exe'
-    $postgresLog = Join-Path $logDir 'postgres.log'
-    $serverLog = Join-Path $logDir 'server.log'
-
-    foreach ($path in @($appDir, $venvPython, $pgCtl, (Join-Path $dataDir 'PG_VERSION'))) {
-        if (-not (Test-Path -LiteralPath $path)) { Fail "managed runtime path is missing: $path" }
-    }
-
-    $escapedApp = $appDir.Replace("'", "''")
-    $escapedPython = $venvPython.Replace("'", "''")
-    $escapedPgCtl = $pgCtl.Replace("'", "''")
-    $escapedData = $dataDir.Replace("'", "''")
-    $escapedPgLog = $postgresLog.Replace("'", "''")
-    $escapedServerLog = $serverLog.Replace("'", "''")
-
-    $content = @"
-`$ErrorActionPreference = 'Stop'
-`$env:PYTHONUTF8 = '1'
-& '$escapedPgCtl' status -D '$escapedData' *> `$null
-if (`$LASTEXITCODE -ne 0) {
-    & '$escapedPgCtl' start -D '$escapedData' -l '$escapedPgLog' -o '-h 127.0.0.1 -p $port' -w
-    if (`$LASTEXITCODE -ne 0) { throw 'failed to start the private LightHouse PostgreSQL cluster' }
-}
-Set-Location -LiteralPath '$escapedApp'
-& '$escapedPython' -m lighthouse.server *>> '$escapedServerLog'
-"@
-    Write-Utf8NoBom $serverScript $content
-    Protect-CurrentUserFile $serverScript
-
-    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
-    Start-Sleep -Milliseconds 500
-    Start-ScheduledTask -TaskName $TaskName
-
-    $deadline = (Get-Date).AddSeconds(60)
-    do {
-        try {
-            $health = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/healthz" -TimeoutSec 2
-            if ($health.status -eq 'ok') {
-                Write-Step 'LightHouse background task now owns its private Database Kernel'
-                return
-            }
-        }
-        catch { }
-        Start-Sleep -Seconds 1
-    } while ((Get-Date) -lt $deadline)
-    Fail 'LightHouse did not become healthy after enabling the private database startup sequence'
 }
 
 if ($Stage -eq 'Validate') {
@@ -518,4 +536,6 @@ if ($Stage -eq 'Prepare') {
     Prepare-PrivateDatabase
     return
 }
-Finalize-PrivateDatabaseService
+if ($ConfigPath) { Fail 'the service can only be restarted with the active configuration' }
+$serviceInstaller = Join-Path (Get-InstallRoot) 'app\install-windows-service.ps1'
+& $serviceInstaller -Stage Finalize

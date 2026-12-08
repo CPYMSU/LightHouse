@@ -54,16 +54,22 @@ def create_app(
 
     def require_agent_bus():
         if agent_bus is None:
+            if not settings.database_url:
+                raise HTTPException(status_code=409, detail=settings.database_status()["next_step"])
             raise HTTPException(status_code=409, detail="Agent Bus is not configured")
         return agent_bus
 
     def require_usage():
         if usage_store is None:
+            if not settings.database_url:
+                raise HTTPException(status_code=409, detail=settings.database_status()["next_step"])
             raise HTTPException(status_code=409, detail="Model usage tracking is not configured")
         return usage_store
 
     def require_massive_build():
         if massive_build is None:
+            if not settings.database_url:
+                raise HTTPException(status_code=409, detail=settings.database_status()["next_step"])
             raise HTTPException(status_code=409, detail="Massive Build is not configured")
         return massive_build
 

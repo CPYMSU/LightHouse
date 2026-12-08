@@ -13,7 +13,7 @@ def test_release_version_is_consistent():
     assert __version__ == "1.8.0"
     assert 'version = "1.8.0"' in project
     assert '__version__ = "1.8.0"' in package
-    assert windows.count("v=1.8.0") == 3
+    assert windows.count("v=1.8.0") == 2
     assert "# LightHouse OS 1.8.0" in release_notes
     assert "Memory Resolution" in release_notes
     assert "memory_expand" in release_notes

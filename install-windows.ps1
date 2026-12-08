@@ -6,12 +6,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-# The public entry point stays tiny and PowerShell 5.1-safe. Installation is
-# deliberately sequenced as Database -> Application -> Background Service so
-# no health check can run before the final startup script exists.
-$DatabaseHelperUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-database.ps1?v=1.8.0&rev=20260727-memory-resolution'
-$ApplicationCoreUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-core.ps1?v=1.8.0&rev=20260727-memory-resolution'
-$ServiceInstallerUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-service.ps1?v=1.8.0&rev=20260727-memory-resolution'
+# A new installation starts the application and API before the user chooses PostgreSQL.
+$ApplicationCoreUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-core.ps1?v=1.8.0&rev=optional-database-1'
+$ServiceInstallerUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-service.ps1?v=1.8.0&rev=optional-database-1'
 
 if ($env:LIGHTHOUSE_BOOTSTRAP_VALIDATE -eq '1') {
     Write-Output 'LightHouse Windows bootstrap OK'
@@ -92,19 +89,12 @@ function Stop-LightHouseRuntime {
     throw 'LightHouse runtime could not be stopped before upgrade. Close any open lh terminals and retry.'
 }
 
-$databaseFile = Join-Path $env:TEMP ("lighthouse-install-database-{0}.ps1" -f ([guid]::NewGuid().ToString('N')))
 $coreFile = Join-Path $env:TEMP ("lighthouse-install-core-{0}.ps1" -f ([guid]::NewGuid().ToString('N')))
 $serviceFile = Join-Path $env:TEMP ("lighthouse-install-service-{0}.ps1" -f ([guid]::NewGuid().ToString('N')))
 
 try {
-    Invoke-WebRequest -UseBasicParsing -Uri $DatabaseHelperUrl -OutFile $databaseFile
     Invoke-WebRequest -UseBasicParsing -Uri $ApplicationCoreUrl -OutFile $coreFile
     Invoke-WebRequest -UseBasicParsing -Uri $ServiceInstallerUrl -OutFile $serviceFile
-
-    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $databaseFile -Stage Prepare
-    if ($LASTEXITCODE -ne 0) {
-        throw "LightHouse private database preparation exited with code $LASTEXITCODE"
-    }
 
     Stop-LightHouseRuntime
 
@@ -120,7 +110,8 @@ try {
     }
     Sync-LightHouseCommandPath
     Write-Host 'LightHouse is ready. Run: lh' -ForegroundColor Green
+    Write-Host 'Database options: lh database status'
 }
 finally {
-    Remove-Item -LiteralPath $databaseFile, $coreFile, $serviceFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $coreFile, $serviceFile -Force -ErrorAction SilentlyContinue
 }

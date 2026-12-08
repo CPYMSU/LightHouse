@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+
+import pytest
 
 
 def _database_installer() -> str:
@@ -63,11 +69,40 @@ def test_windows_public_bootstrap_refreshes_staged_helpers_without_version_drift
 
     helper_urls = re.findall(
         r"https://raw\.githubusercontent\.com/CPYMSU/LightHouse/main/"
-        r"install-windows-(?:database|core|service)\.ps1\?v=([^&']+)&rev=([^']+)",
+        r"install-windows-(?:core|service)\.ps1\?v=([^&']+)&rev=([^']+)",
         script,
     )
-    assert len(helper_urls) == 3
+    assert len(helper_urls) == 2
     assert {version for version, _revision in helper_urls} == {"1.8.0"}
     revisions = {revision for _version, revision in helper_urls}
     assert len(revisions) == 1
     assert next(iter(revisions)).strip()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+def test_external_database_setup_only_writes_candidate_config(tmp_path):
+    active = tmp_path / "config.json"
+    candidate = tmp_path / "candidate.json"
+    original = {"model": "fixture"}
+    active.write_text(json.dumps(original), encoding="utf-8")
+    candidate.write_text(json.dumps(original), encoding="utf-8")
+    url = "postgresql://db.example.invalid:55433/lighthouse"
+
+    result = subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            "install-windows-database.ps1", "-Stage", "Prepare", "-Mode", "External",
+            "-ConfigPath", str(candidate),
+        ],
+        env={**os.environ, "LIGHTHOUSE_HOME": str(tmp_path), "LIGHTHOUSE_DATABASE_URL": url},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(active.read_text(encoding="utf-8")) == original
+    assert json.loads(candidate.read_text(encoding="utf-8")) == {
+        **original, "database_url": url, "database_managed": False,
+    }
+    assert not (tmp_path / "postgres" / "data").exists()

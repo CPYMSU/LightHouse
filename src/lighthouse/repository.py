@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from threading import RLock
 from typing import Any
@@ -237,12 +238,23 @@ class PostgresRepository:
         return OperationView(id=str(row["id"]), status=OperationStatus(row["status"]), capability=row["capability"], kernel=KernelMode(row["kernel"]), target_id=str(row["target_id"]), workspace_id=str(row["workspace_id"]), actor=row["actor"], envelope=row["envelope"], envelope_hash=row["envelope_hash"], request_hash=row["request_hash"], created_at=row["created_at"], updated_at=row["updated_at"])
 
     def migrate(self, sql: str) -> None:
+        """Apply the transaction-free migration bundle once for this schema."""
+        digest = hashlib.sha256(sql.encode("utf-8")).hexdigest()
         with self._connect() as connection:
             connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))",
                 ("lighthouse:migrations",),
             )
-            connection.execute(sql)
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS lh_schema_migrations "
+                "(digest TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+            )
+            applied = connection.execute(
+                "SELECT 1 FROM lh_schema_migrations WHERE digest = %s", (digest,)
+            ).fetchone()
+            if applied is None:
+                connection.execute(sql)
+                connection.execute("INSERT INTO lh_schema_migrations (digest) VALUES (%s)", (digest,))
 
     def create_target(self, *, name: str, kind: TargetKind, config: dict[str, Any]) -> Target:
         with self._connect() as connection:

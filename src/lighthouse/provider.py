@@ -89,7 +89,7 @@ def _strip_fence(text: str) -> str:
 class DisabledProvider:
     def decide(self, *, system_prompt: str, state: dict[str, Any]) -> AgentDecision:
         raise ModelNotConfiguredError(
-            "AI model is not configured; set LIGHTHOUSE_MODEL, "
+            "Configure the AI model with `lh login` or set LIGHTHOUSE_MODEL, "
             "LIGHTHOUSE_MODEL_BASE_URL and LIGHTHOUSE_MODEL_API_KEY"
         )
 

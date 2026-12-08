@@ -272,7 +272,7 @@ def _tail(path: Path, limit: int = 40) -> str:
     return "\n".join(lines[-limit:])
 
 
-def _ensure_managed_database(config: dict[str, Any]) -> None:
+def ensure_managed_database(config: dict[str, Any]) -> None:
     if not bool(config.get("database_managed")):
         return
     postgres_bin = Path(str(config.get("postgres_bin") or ""))
@@ -303,6 +303,8 @@ def _ensure_managed_database(config: dict[str, Any]) -> None:
             str(log_path),
             "-o",
             f"-h 127.0.0.1 -p {port}",
+            "-t",
+            "15",
             "-w",
         ],
         stdout=subprocess.PIPE,
@@ -319,7 +321,7 @@ def _ensure_managed_database(config: dict[str, Any]) -> None:
 
 def _base_instance_config() -> dict[str, Any]:
     config = _read_json(base_config_path())
-    if not config.get("database_url"):
+    if not config.get("url") and not config.get("database_url"):
         raise InstanceError("LightHouse is not installed; run the platform installer first")
     return config
 
@@ -338,8 +340,6 @@ def _new_instance_id(name: str | None) -> tuple[str, str]:
 
 
 def _launch(record: InstanceRecord) -> subprocess.Popen[bytes]:
-    config = _read_json(Path(record.config_path))
-    _ensure_managed_database(config)
     log_dir = Path(record.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     stdout_path = log_dir / "server.log"

@@ -4,10 +4,11 @@ from importlib.resources import files
 import os
 from typing import Any
 
+from .agent import AgentRuntime
 from .agent_adapter import AgentRepositoryAdapter
 from .agent_capabilities import AGENT_BUS_CAPABILITIES
 from .agent_registry import AgentBus2Registry
-from .agent_store import PostgresAgentStore
+from .agent_store import InMemoryAgentStore, PostgresAgentStore
 from .capabilities import CapabilityRegistry, DEFAULT_CAPABILITIES
 from .config import Settings
 from .data_capabilities import DATA_KERNEL_CAPABILITIES
@@ -37,12 +38,32 @@ from .model_usage import PostgresModelUsageStore
 from .neuron_adaptation import AdaptivePostgresNeuronRuntime
 from .neuron_runtime import NeuronReflexWorker
 from .provider import DisabledProvider
-from .repository import PostgresRepository
+from .repository import InMemoryRepository, PostgresRepository
 from .research_capabilities import RESEARCH_CAPABILITIES
 from .tool_registry import PostgresToolRegistry
 from .warehouse_federation import warehouse_instance_uuid
 from .warehouse_federation_client import WarehouseFederationWorker
 from .warehouse_federation_store import WarehouseFederationStore
+from .work_intensity import WorkIntensityMixin
+
+
+class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
+    memory_prompt = ""
+
+    def __init__(self, repository, kernel, provider, settings: Settings):
+        super().__init__(repository, kernel, provider)
+        self.settings = settings
+
+    def _system_prompt(self, run) -> str:
+        setup = self.settings.database_status()
+        return (
+            "LightHouse is in basic mode. Run state is temporary and PostgreSQL features "
+            "such as durable memory and the Agent Bus are unavailable. Help the operator "
+            "understand how to enable PostgreSQL when they ask. Installation is a separate "
+            "command for the operator to run locally. "
+            f"{setup['next_step']}\n"
+            + super()._system_prompt(run)
+        )
 
 
 class _WorkerGroup:
@@ -58,25 +79,41 @@ class _WorkerGroup:
 
 def migration_sql() -> str:
     root = files("lighthouse.sql")
-    return "\n".join(
-        root.joinpath(name).read_text(encoding="utf-8")
-        for name in (
-            "0001_core.sql",
-            "0002_memory_runtime.sql",
-            "0003_context_intelligence.sql",
-            "0004_emergent_neurons.sql",
-            "0005_neuron_trigger_hardening.sql",
-            "0006_tool_registry_mega_projects.sql",
-            "0007_agent_observatory_massive_build.sql",
-            "0008_operation_event_sequence.sql",
-            "0009_persistent_emergent_personality.sql",
-            "0010_memory_resolution_layers.sql",
-            "0011_warehouse_federation.sql",
-        )
+    migration_names = (
+        "0001_core.sql",
+        "0002_memory_runtime.sql",
+        "0003_context_intelligence.sql",
+        "0004_emergent_neurons.sql",
+        "0005_neuron_trigger_hardening.sql",
+        "0006_tool_registry_mega_projects.sql",
+        "0007_agent_observatory_massive_build.sql",
+        "0008_operation_event_sequence.sql",
+        "0009_persistent_emergent_personality.sql",
+        "0010_memory_resolution_layers.sql",
+        "0011_warehouse_federation.sql",
     )
+    statements = []
+    for name in migration_names:
+        sql = root.joinpath(name).read_text(encoding="utf-8").strip()
+        # Keep the transaction and its advisory lock open across all packaged scripts.
+        statements.append(sql.removeprefix("BEGIN;\n").removesuffix("\nCOMMIT;"))
+    return "\n".join(statements)
 
 
 def build_kernel(settings: Settings, *, migrate: bool = True) -> OperationKernel:
+    local_executors = {
+        "system": SystemExecutor(rust_kernel_binary=settings.rust_kernel_binary or None),
+        "project_file": ProjectFileExecutor(),
+        "desktop": DesktopExecutor(),
+        "research": ResearchExecutor(),
+    }
+    if not settings.database_url:
+        capabilities = (*DEFAULT_CAPABILITIES, *SYSTEM_TYPED_CAPABILITIES, *RESEARCH_CAPABILITIES)
+        return OperationKernel(
+            InMemoryRepository(),
+            CapabilityRegistry(cap for cap in capabilities if cap.executor in local_executors),
+            local_executors,
+        )
     repository = PostgresRepository(settings.database_url)
     if migrate:
         repository.migrate(migration_sql())
@@ -122,18 +159,13 @@ def build_kernel(settings: Settings, *, migrate: bool = True) -> OperationKernel
         registry,
         {
             "postgres": PostgresExecutor(catalog),
-            "system": SystemExecutor(
-                rust_kernel_binary=settings.rust_kernel_binary or None,
-            ),
-            "project_file": ProjectFileExecutor(),
-            "desktop": DesktopExecutor(),
+            **local_executors,
             "agent_bus": agent_bus_executor,
             "mega_project": MegaProjectExecutor(
                 tool_registry=tool_registry,
                 project_store=project_store,
             ),
             "massive_build": MassiveBuildExecutor(store=massive_build),
-            "research": ResearchExecutor(),
         },
         target_resolver=DataTargetResolver(catalog),
         data_catalog=catalog,
@@ -151,10 +183,8 @@ def build_kernel(settings: Settings, *, migrate: bool = True) -> OperationKernel
     return kernel
 
 
-def build_brain(settings: Settings, kernel: OperationKernel) -> MegaProjectLightHouseBrain:
-    usage_store = getattr(kernel, "usage_store", None) or PostgresModelUsageStore(
-        settings.database_url
-    )
+def build_brain(settings: Settings, kernel: OperationKernel) -> AgentRuntime:
+    usage_store = getattr(kernel, "usage_store", None)
     if settings.model and settings.model_base_url and settings.model_api_key:
         provider = IntensityAwareAgentBusProvider(
             base_url=settings.model_base_url,
@@ -163,11 +193,15 @@ def build_brain(settings: Settings, kernel: OperationKernel) -> MegaProjectLight
             timeout=settings.model_timeout,
             json_mode=settings.model_json_mode,
             max_state_chars=settings.model_max_state_chars,
-            usage_recorder=usage_store.record,
+            usage_recorder=usage_store.record if usage_store is not None else None,
             transport_retries=1,
         )
     else:
         provider = DisabledProvider()
+    if not settings.database_url:
+        return BasicAgentRuntime(
+            AgentRepositoryAdapter(InMemoryAgentStore(), kernel.repository), kernel, provider, settings
+        )
     state_repository = AgentRepositoryAdapter(
         PostgresAgentStore(settings.database_url),
         kernel.repository,

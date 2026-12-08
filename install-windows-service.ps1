@@ -64,8 +64,7 @@ function New-ServerScriptContent(
     [string]$ConfigPath,
     [string]$StdoutPath,
     [string]$StderrPath,
-    [string]$StartupPath,
-    [string]$DatabasePrelude = ''
+    [string]$StartupPath
 ) {
     $escapedPython = Escape-SingleQuoted $PythonPath
     $escapedWorking = Escape-SingleQuoted $WorkingDirectory
@@ -78,10 +77,10 @@ function New-ServerScriptContent(
 `$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
 `$env:LIGHTHOUSE_CONFIG = '$escapedConfig'
+`$env:LIGHTHOUSE_HOME = Split-Path -Parent '$escapedConfig'
 `$env:LIGHTHOUSE_INSTANCE_ID = 'default'
 try {
     "`$(Get-Date -Format o) START" | Add-Content -LiteralPath '$escapedStartup' -Encoding UTF8
-$DatabasePrelude
     Set-Location -LiteralPath '$escapedWorking'
     "`$(Get-Date -Format o) STARTING API" | Add-Content -LiteralPath '$escapedStartup' -Encoding UTF8
     `$apiProcess = Start-Process -FilePath '$escapedPython' -ArgumentList $ApiArgumentsLiteral -WorkingDirectory '$escapedWorking' -NoNewWindow -PassThru -Wait -RedirectStandardOutput '$escapedStdout' -RedirectStandardError '$escapedStderr'
@@ -143,7 +142,7 @@ if ($Stage -eq 'ValidateGenerated') {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         Fail 'generated startup validation supports Windows only'
     }
-    $root = Join-Path $env:TEMP ("lighthouse-generated-startup-{0}" -f ([guid]::NewGuid().ToString('N')))
+    $root = Join-Path $env:TEMP ("lighthouse generated startup {0}" -f ([guid]::NewGuid().ToString('N')))
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     try {
         $probe = Join-Path $root 'probe.py'
@@ -155,7 +154,7 @@ if ($Stage -eq 'ValidateGenerated') {
         Write-Utf8NoBom $probe "import sys`nsys.stderr.write('INFO: Started server process [12345]\n')`nsys.stderr.flush()`nraise SystemExit(0)`n"
         Write-Utf8NoBom $config '{"instance_id":"default","port":8787}'
         $python = (Get-Command python.exe -ErrorAction Stop).Source
-        $probeLiteral = "@('$(Escape-SingleQuoted $probe)')"
+        $probeLiteral = "@('`"$(Escape-SingleQuoted $probe)`"')"
         $content = New-ServerScriptContent `
             -PythonPath $python `
             -ApiArgumentsLiteral $probeLiteral `
@@ -203,13 +202,13 @@ $ConfigFile = Join-Path $InstallRoot 'config.json'
 $Config = Read-JsonConfig $ConfigFile
 if (-not $Config.ContainsKey('port')) { Fail 'application installation did not provide the default instance port' }
 $ApiPort = [int]$Config['port']
-$ManagedDatabase = $Config.ContainsKey('database_managed') -and [bool]$Config['database_managed']
 
 $AppDir = Join-Path $InstallRoot 'app'
 $VenvPython = Join-Path $InstallRoot 'venv\Scripts\python.exe'
 $LhExe = Join-Path $InstallRoot 'venv\Scripts\lh.exe'
 $LogDir = Join-Path $InstallRoot 'logs'
 $ServerScript = Join-Path $InstallRoot 'start-server.ps1'
+$ServiceIdPath = Join-Path $InstallRoot 'service-id.txt'
 $ServerLog = Join-Path $LogDir 'server.log'
 $ServerErrorLog = Join-Path $LogDir 'server-error.log'
 $StartupLog = Join-Path $LogDir 'startup-error.log'
@@ -220,42 +219,23 @@ foreach ($path in @($AppDir, $VenvPython, $LhExe, $ConfigFile)) {
     if (-not (Test-Path -LiteralPath $path)) { Fail "runtime path is missing: $path" }
 }
 
-$databasePrelude = ''
-if ($ManagedDatabase) {
-    $PostgresBin = [string]$Config['postgres_bin']
-    $DataDir = [string]$Config['postgres_data_dir']
-    $DatabasePort = [int]$Config['database_port']
-    $PgCtl = Join-Path $PostgresBin 'pg_ctl.exe'
-    $PostgresLog = Join-Path $LogDir 'postgres.log'
-    foreach ($path in @($PgCtl, (Join-Path $DataDir 'PG_VERSION'))) {
-        if (-not (Test-Path -LiteralPath $path)) { Fail "managed database runtime path is missing: $path" }
-    }
-    $escapedPgCtl = Escape-SingleQuoted $PgCtl
-    $escapedData = Escape-SingleQuoted $DataDir
-    $escapedPgLog = Escape-SingleQuoted $PostgresLog
-    $databasePrelude = @"
-    `$nativePreference = `$ErrorActionPreference
-    `$ErrorActionPreference = 'Continue'
-    & '$escapedPgCtl' status -D '$escapedData' *> `$null
-    `$databaseStatus = `$LASTEXITCODE
-    if (`$databaseStatus -ne 0) {
-        & '$escapedPgCtl' start -D '$escapedData' -l '$escapedPgLog' -o '-h 127.0.0.1 -p $DatabasePort' -w *> `$null
-        `$databaseStatus = `$LASTEXITCODE
-    }
-    `$ErrorActionPreference = `$nativePreference
-    if (`$databaseStatus -ne 0) { throw 'failed to start the private LightHouse PostgreSQL cluster' }
-"@
+$ServiceId = if (Test-Path -LiteralPath $ServiceIdPath -PathType Leaf) {
+    ([string](Get-Content -LiteralPath $ServiceIdPath -Raw -Encoding UTF8)).Trim()
+} else { '' }
+if ($ServiceId -cnotmatch '^[a-f0-9]{32}$') {
+    $ServiceId = [guid]::NewGuid().ToString('N')
+    Write-Utf8NoBom $ServiceIdPath $ServiceId
+    Protect-CurrentUserFile $ServiceIdPath
 }
 
 $serverContent = New-ServerScriptContent `
     -PythonPath $VenvPython `
-    -ApiArgumentsLiteral "@('-m', 'lighthouse.server')" `
+    -ApiArgumentsLiteral "@('-m', 'lighthouse.server', '--windows-service-id', '$ServiceId')" `
     -WorkingDirectory $AppDir `
     -ConfigPath $ConfigFile `
     -StdoutPath $ServerLog `
     -StderrPath $ServerErrorLog `
-    -StartupPath $StartupLog `
-    -DatabasePrelude $databasePrelude
+    -StartupPath $StartupLog
 Write-Utf8NoBom $ServerScript $serverContent
 Protect-CurrentUserFile $ServerScript
 
@@ -291,7 +271,7 @@ if (-not (Wait-ApiHealth 20)) {
             '-ExecutionPolicy',
             'Bypass',
             '-File',
-            $ServerScript
+            ('"{0}"' -f $ServerScript)
         )
         Start-Process -FilePath $PowerShellExe -WindowStyle Hidden -ArgumentList $fallbackArguments -RedirectStandardError $DirectError | Out-Null
     }
@@ -305,11 +285,6 @@ if (-not (Wait-ApiHealth 45)) {
 $previousConfig = $env:LIGHTHOUSE_CONFIG
 try {
     $env:LIGHTHOUSE_CONFIG = $ConfigFile
-    & $LhExe migrate | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Show-StartupDiagnostics $InstallRoot
-        Fail 'database migration failed after the API became healthy'
-    }
     & $LhExe doctor
     if ($LASTEXITCODE -ne 0) {
         Show-StartupDiagnostics $InstallRoot
