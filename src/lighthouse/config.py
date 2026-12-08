@@ -5,9 +5,11 @@ import getpass
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any
 
 from .codex_engine.models import normalize_engine_mode
+from .instances import base_config_path
 from .secrets import control_api_key, model_api_key
 
 
@@ -27,8 +29,8 @@ def _boolean(value: Any, *, default: bool = False) -> bool:
     return str(value).strip().lower() not in {"0", "false", "off", "no"}
 
 
-def _local_config() -> dict[str, Any]:
-    path = Path(os.environ.get("LIGHTHOUSE_CONFIG") or Path.home() / ".lighthouse" / "config.json").expanduser()
+def local_config() -> dict[str, Any]:
+    path = Path(os.environ.get("LIGHTHOUSE_CONFIG") or base_config_path()).expanduser()
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
@@ -56,15 +58,48 @@ class Settings:
     codex_model: str = ""
     codex_network_access: bool = False
     rust_kernel_binary: str = ""
+    database_managed: bool = False
+    database_unavailable: bool = False
+
+    @property
+    def database_mode(self) -> str:
+        return "postgres" if self.database_url else "basic"
+
+    def database_status(self) -> dict[str, bool | str]:
+        setup_supported = sys.platform == "win32" and self.instance_id == "default"
+        state = "unavailable" if self.database_unavailable else "disabled"
+        if self.database_url:
+            state = "ready"
+            next_step = "PostgreSQL is active."
+        elif setup_supported:
+            next_step = (
+                "Run `lh database install` locally to enable private PostgreSQL. "
+                "For an existing PostgreSQL server, set LIGHTHOUSE_DATABASE_URL and "
+                "run `lh database install --external`."
+            )
+        else:
+            next_step = "Configure PostgreSQL for this instance and restart it."
+        return {
+            "mode": self.database_mode,
+            "state": state,
+            "configured": bool(self.database_url or self.database_unavailable),
+            "managed": self.database_managed,
+            "setup_supported": setup_supported,
+            "next_step": next_step,
+        }
 
     @classmethod
     def from_env(cls) -> "Settings":
-        local = _local_config()
-        default_database = f"postgresql://{getpass.getuser()}@127.0.0.1:5432/lighthouse"
-        database_url = os.environ.get("LIGHTHOUSE_DATABASE_URL", "").strip() or str(local.get("database_url") or "").strip() or default_database
+        local = local_config()
+        configured_database = str(local.get("database_url") or "").strip()
+        environment_database = os.environ.get("LIGHTHOUSE_DATABASE_URL", "").strip()
+        if sys.platform == "win32" and local.get("platform") == "windows":
+            database_url = configured_database
+        else:
+            database_url = environment_database or configured_database
+        if not database_url and sys.platform != "win32" and local.get("database_mode") != "basic":
+            database_url = f"postgresql://{getpass.getuser()}@127.0.0.1:5432/lighthouse"
         api_key = control_api_key()
-        if not database_url:
-            raise RuntimeError("LIGHTHOUSE_DATABASE_URL is required")
         if len(api_key) < 16:
             raise RuntimeError("LightHouse control credential is missing; run the platform installer or set LIGHTHOUSE_API_KEY")
         json_mode_value = os.environ.get("LIGHTHOUSE_MODEL_JSON_MODE") or local.get("model_json_mode") or "1"
@@ -82,6 +117,7 @@ class Settings:
         instance_name = os.environ.get("LIGHTHOUSE_INSTANCE_NAME", "").strip() or str(local.get("instance_name") or instance_id).strip()
         return cls(
             database_url=database_url,
+            database_managed=bool(configured_database and database_url == configured_database and local.get("database_managed")),
             api_key=api_key,
             host=os.environ.get("LIGHTHOUSE_HOST", str(local.get("host") or "127.0.0.1")),
             port=int(os.environ.get("LIGHTHOUSE_PORT", str(local.get("port") or "8787"))),

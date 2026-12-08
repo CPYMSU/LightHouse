@@ -140,10 +140,10 @@ function ConvertTo-PlainText([Security.SecureString]$Secure) {
 
 function Test-LightHouseSecret([string]$Python, [string]$Kind) {
     $script = if ($Kind -eq 'control') {
-        "from lighthouse.secrets import control_api_key; print('1' if len(control_api_key()) >= 16 else '0')"
+        "from lighthouse.secrets import CONTROL_KEY_SERVICE, keychain_get; print('1' if len(keychain_get(CONTROL_KEY_SERVICE) or '') >= 16 else '0')"
     }
     else {
-        "from lighthouse.secrets import model_api_key; print('1' if bool(model_api_key()) else '0')"
+        "from lighthouse.secrets import MODEL_KEY_SERVICE, keychain_get; print('1' if keychain_get(MODEL_KEY_SERVICE) else '0')"
     }
     $value = (& $Python -c $script 2>$null | Out-String).Trim()
     return $value -eq '1'
@@ -201,8 +201,11 @@ if (-not $Git) {
 if (-not $Git) { Fail 'Git did not become available' }
 
 $Config = Read-JsonConfig $ConfigFile
-if (-not $Config.ContainsKey('database_url') -or -not [string]$Config['database_url']) {
-    Fail 'database preparation did not provide database_url'
+if (-not $Config['database_url'] -and $env:LIGHTHOUSE_DATABASE_URL) {
+    $databaseUrl = $env:LIGHTHOUSE_DATABASE_URL.Trim()
+    if ($databaseUrl -notmatch '^postgres(?:ql)?://') { Fail 'LIGHTHOUSE_DATABASE_URL must be a PostgreSQL URL' }
+    $Config['database_url'] = $databaseUrl
+    $Config['database_managed'] = $false
 }
 $PreferredApiPort = if ($Config.ContainsKey('port')) { [int]$Config['port'] } else { $ApiPortStart }
 $ApiPort = Find-FreeApiPort $PreferredApiPort
@@ -228,13 +231,16 @@ Write-Step 'Installing the complete LightHouse package'
 if ($LASTEXITCODE -ne 0) { Fail 'failed to create the Python virtual environment' }
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 $VenvPip = Join-Path $VenvDir 'Scripts\pip.exe'
-$LhExe = Join-Path $VenvDir 'Scripts\lh.exe'
 & $VenvPython -m pip install --upgrade pip
 if ($LASTEXITCODE -ne 0) { Fail 'pip upgrade failed' }
 & $VenvPip install --upgrade $AppDir
 if ($LASTEXITCODE -ne 0) { Fail 'LightHouse package installation failed' }
 
-if (-not (Test-LightHouseSecret $VenvPython 'control')) {
+if ($env:LIGHTHOUSE_API_KEY) {
+    if ($env:LIGHTHOUSE_API_KEY.Trim().Length -lt 16) { Fail 'LIGHTHOUSE_API_KEY must be at least 16 characters' }
+    Set-LightHouseSecret $VenvPython $ControlService $env:LIGHTHOUSE_API_KEY.Trim()
+}
+elseif (-not (Test-LightHouseSecret $VenvPython 'control')) {
     $random = New-Object byte[] 48
     $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $generator.GetBytes($random) } finally { $generator.Dispose() }
@@ -257,24 +263,20 @@ elseif ($Config.ContainsKey('model')) {
 }
 else { '' }
 
-$HasModelKey = Test-LightHouseSecret $VenvPython 'model'
-$ModelKey = $env:LIGHTHOUSE_MODEL_API_KEY
-if (-not $ModelBaseUrl) { $ModelBaseUrl = Read-Host 'Model API base URL (for example https://api.openai.com/v1)' }
-if (-not $ModelName) { $ModelName = Read-Host 'Model name' }
-if (-not $HasModelKey) {
-    if (-not $ModelKey) {
-        $secureModel = Read-Host 'Model API key' -AsSecureString
-        $ModelKey = ConvertTo-PlainText $secureModel
-    }
-    if (-not $ModelKey) { Fail 'model API key is required' }
-    Set-LightHouseSecret $VenvPython $ModelService $ModelKey
+if (-not $ModelBaseUrl) {
+    $ModelBaseUrl = Read-Host 'Model API base URL (for example https://api.openai.com/v1, or press Enter to set up later)'
 }
-if (-not $ModelBaseUrl -or -not $ModelName) {
-    Fail 'model API base URL and model name are required'
+if ($ModelBaseUrl) {
+    if (-not $ModelName) { $ModelName = Read-Host 'Model name' }
+    $ModelKey = ([string]$env:LIGHTHOUSE_MODEL_API_KEY).Trim()
+    if ($ModelName -and -not $ModelKey -and -not (Test-LightHouseSecret $VenvPython 'model')) {
+        $ModelKey = ConvertTo-PlainText (Read-Host 'Model API key (or press Enter to set up later)' -AsSecureString)
+    }
+    if ($ModelKey) { Set-LightHouseSecret $VenvPython $ModelService $ModelKey }
 }
 
 $Config['url'] = "http://127.0.0.1:$ApiPort"
-$Config['model_base_url'] = $ModelBaseUrl.TrimEnd('/')
+$Config['model_base_url'] = ([string]$ModelBaseUrl).Trim().TrimEnd('/')
 $Config['model'] = $ModelName
 $Config['model_json_mode'] = $true
 $Config['actor'] = $env:USERNAME
@@ -287,12 +289,15 @@ $Config['instance_kind'] = 'system'
 Save-Config $ConfigFile $Config
 
 $previousConfig = $env:LIGHTHOUSE_CONFIG
+$previousInstallRoot = $env:LIGHTHOUSE_HOME
 try {
     $env:LIGHTHOUSE_CONFIG = $ConfigFile
+    $env:LIGHTHOUSE_HOME = $InstallRoot
     & $VenvPython -c "from lighthouse.instances import ensure_default_instance; ensure_default_instance()"
     if ($LASTEXITCODE -ne 0) { Fail 'failed to register the default LightHouse instance' }
 }
 finally {
+    $env:LIGHTHOUSE_HOME = $previousInstallRoot
     if ($null -eq $previousConfig) {
         Remove-Item Env:LIGHTHOUSE_CONFIG -ErrorAction SilentlyContinue
     }
@@ -301,7 +306,13 @@ finally {
     }
 }
 
-$cmdContent = "@echo off`r`n`"$LhExe`" %*`r`n"
+$cmdContent = @(
+    '@echo off'
+    'setlocal'
+    'set "LIGHTHOUSE_HOME=%~dp0.."'
+    '"%~dp0..\venv\Scripts\lh.exe" %*'
+    ''
+) -join "`r`n"
 Write-Utf8NoBom $LhCmd $cmdContent
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

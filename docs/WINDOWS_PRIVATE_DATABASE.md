@@ -1,22 +1,32 @@
-# Windows Private Database Kernel
+# Windows PostgreSQL setup
 
-LightHouse 0.7.1 no longer asks ordinary Windows users for an existing PostgreSQL `postgres` password.
+New Windows installations can run LightHouse without a PostgreSQL server.
+With a model API configured, the terminal can handle AI-assisted tasks using
+system, desktop, and research capabilities. State in basic mode lasts until
+the background service restarts. PostgreSQL enables durable conversations and
+memory, the Agent Bus, and other database-backed features. Upgrades preserve
+existing PostgreSQL connections and data.
 
-The Windows installer uses PostgreSQL 16 command-line tools to initialize a private cluster under:
-
-```text
-%USERPROFILE%\.lighthouse\postgres\data
+```powershell
+lh database status
+lh database install
 ```
 
-The cluster:
+The second command prepares a private cluster and switches the default local
+service to it once setup succeeds. The command uses PostgreSQL 16 command-line
+tools already installed on the computer or obtains them through WinGet. The
+cluster lives under `%USERPROFILE%\.lighthouse\postgres\data` by default.
+It listens on loopback starting at port 55432 and uses a generated LightHouse
+credential. The current-user scheduled task starts the application, which
+starts the configured private cluster as needed. Private configuration and
+data are preserved if a PostgreSQL setup attempt needs to be retried.
 
-- runs only on `127.0.0.1`;
-- uses a generated `lighthouse` credential;
-- owns only the private `lighthouse` database;
-- records its managed port and paths in the current-user protected LightHouse config;
-- is started before the LightHouse API by the current-user Scheduled Task;
-- does not modify existing PostgreSQL roles, databases, authentication rules or services.
+To use an existing PostgreSQL database, supply its connection URL through
+the `LIGHTHOUSE_DATABASE_URL` environment variable and run the following command.
 
-If an explicit `database_url` already exists and is not marked as managed, the installer preserves it instead of creating a private cluster.
+```powershell
+lh database install --external
+```
 
-The uninstaller stops only a database marked with `database_managed=true`. External PostgreSQL installations are left untouched.
+Use a database intended for LightHouse. The configured user needs permission
+to create and update the LightHouse schema.

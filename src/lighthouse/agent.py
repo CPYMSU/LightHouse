@@ -30,6 +30,12 @@ _TERMINAL_AGENT_STATES = {
 class AgentRuntime:
     """Durable plan/act/observe/verify loop built on Operation Kernel receipts."""
 
+    memory_prompt = (
+        'Use {"kind":"memory_expand","arguments":{"depth":"focused|deep"},"reason":"what is missing"} '
+        "to request more context. Every run begins with a compact memory index. Before asking the user "
+        "about prior work, request memory_expand when the index lacks the necessary history or evidence. "
+    )
+
     def __init__(
         self,
         repository: Repository,
@@ -579,13 +585,11 @@ class AgentRuntime:
             "capabilities over arbitrary shell. After changing code, inspect git diff and run "
             "relevant tests before final. Never claim success without a successful operation "
             "Receipt. A write may pause for permission; do not work around that boundary. "
-            "Return exactly one JSON object and no prose. Allowed objects are: "
+            "Return exactly one JSON object and no prose. Standard decision objects are: "
             '{"kind":"tool","capability":"exact.name","arguments":{},"reason":"brief"}, '
             '{"kind":"final","message":"verified result","reason":"brief"}, or '
-            '{"kind":"ask","message":"specific question","reason":"brief"}, or '
-            '{"kind":"memory_expand","arguments":{"depth":"focused|deep"},"reason":"what is missing"}. '
-            "Every run begins with a compact memory index. Before asking the user about prior work, "
-            "request memory_expand when the index lacks the necessary history or evidence. "
-            "Capability atlas: "
+            '{"kind":"ask","message":"specific question","reason":"brief"}. '
+            + self.memory_prompt
+            + "Capability atlas: "
             + json.dumps(atlas, ensure_ascii=False, separators=(",", ":"))
         )

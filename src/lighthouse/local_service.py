@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .instances import base_config_path
+
 
 _LABEL = "com.cpym.su.lighthouse"
 
@@ -17,7 +19,7 @@ _LABEL = "com.cpym.su.lighthouse"
 def _config_path() -> Path:
     return Path(
         os.environ.get("LIGHTHOUSE_CONFIG")
-        or Path.home() / ".lighthouse" / "config.json"
+        or base_config_path()
     ).expanduser()
 
 

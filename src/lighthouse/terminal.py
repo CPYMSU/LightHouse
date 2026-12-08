@@ -41,7 +41,14 @@ def _config() -> tuple[Path, dict[str, Any]]:
 
 def _save(config: dict[str, Any]) -> None:
     path, _current = _config()
-    legacy.save_config(path, config)
+    # A terminal can remain open while another process enables PostgreSQL.
+    value = {key: item for key, item in config.items() if key != "active_database_mode"}
+    for key in ("database_url", "database_managed", "database_mode", "database_port", "postgres_bin", "postgres_data_dir"):
+        if key in _current:
+            value[key] = _current[key]
+        else:
+            value.pop(key, None)
+    legacy.save_config(path, value)
 
 
 def _base_url(config: dict[str, Any]) -> str:
@@ -68,7 +75,13 @@ def _restart_background_service() -> None:
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.cpym.su.lighthouse"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif sys.platform == "win32":
-        subprocess.run(["schtasks.exe", "/Run", "/TN", "LightHouse"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        from .database_setup import DatabaseSetupError, restart_windows_service
+
+        _path, config = _config()
+        try:
+            restart_windows_service(_base_url(config))
+        except DatabaseSetupError as exc:
+            raise legacy.CLIError(str(exc)) from exc
 
 
 def login(*, ui: SwissTerminal | None = None) -> int:
@@ -141,12 +154,15 @@ def ensure_workspace(client: legacy.Client, config: dict[str, Any], project_path
         desktop_target = _named(targets, desktop_name)
         if desktop_target is None:
             desktop_target = client.request("POST", "/v1/targets", {"name": desktop_name, "kind": "desktop", "config": _desktop_config(platform, project_path)})
-    workspaces = client.request("GET", "/v1/workspaces").get("items", [])
+    workspace_response = client.request("GET", "/v1/workspaces")
+    config["active_database_mode"] = workspace_response.get("database_mode")
+    workspaces = workspace_response.get("items", [])
     workspace = _named(workspaces, workspace_name)
     if workspace is None:
         workspace = client.request("POST", "/v1/workspaces", {"name": workspace_name, "data_target_id": None, "system_target_id": system_target["id"], "desktop_target_id": desktop_target["id"] if desktop_target else None})
     if previous_workspace and previous_workspace != str(workspace["id"]):
         config.pop("conversation_id", None)
+        config.pop("last_run_id", None)
         config.pop("memory_scanned_workspace", None)
     config.update({"workspace": workspace["id"], "workspace_name": workspace_name, "mode": "auto", "actor": config.get("actor") or getpass.getuser(), "project_path": str(project_path), "platform": platform, "system_target": system_target["id"], "desktop_target": desktop_target["id"] if desktop_target else None})
     _save(config)
@@ -154,6 +170,8 @@ def ensure_workspace(client: legacy.Client, config: dict[str, Any], project_path
 
 
 def _scan_memory(client: legacy.Client, config: dict[str, Any], ui: SwissTerminal, *, force: bool = False) -> dict[str, Any] | None:
+    if not force and config.get("active_database_mode") == "basic":
+        return None
     workspace = str(config.get("workspace") or "")
     if not workspace or (not force and config.get("memory_scanned_workspace") == workspace):
         return None
@@ -192,7 +210,7 @@ def doctor(*, ui: SwissTerminal | None = None) -> int:
     except Exception as exc:
         checks["api"] = {"ok": False, "error": str(exc)}
     ui.doctor(checks)
-    return 0 if checks["control_key"] else 2
+    return 0 if checks["control_key"] and checks["api"].get("status") == "ok" else 2
 
 
 def _await_operation(client: legacy.Client, operation_id: str, *, timeout: float = 660.0, poll_interval: float = 0.25) -> dict[str, Any]:

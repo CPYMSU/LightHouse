@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
+import logging
+import os
+import sys
 from typing import Any
+from uuid import uuid4
+
+import psycopg
 
 from . import __version__
 from .api_v12 import create_app
-from .config import Settings
+from .config import Settings, local_config
+from .instances import InstanceError, ensure_managed_database
 
 
 class InstanceAwareApp:
     def __init__(self, app: Any, settings: Settings):
         self.app = app
         self.settings = settings
+        self.runtime_id = uuid4().hex
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") == "http" and scope.get("path") == "/healthz":
@@ -22,6 +31,8 @@ class InstanceAwareApp:
                     "instance_id": self.settings.instance_id,
                     "instance_name": self.settings.instance_name,
                     "port": self.settings.port,
+                    "runtime_id": self.runtime_id,
+                    "database_mode": self.settings.database_mode,
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -40,11 +51,29 @@ class InstanceAwareApp:
         await self.app(scope, receive, send)
 
 
+def create_instance_app(settings: Settings) -> InstanceAwareApp:
+    try:
+        if settings.database_managed:
+            ensure_managed_database(local_config())
+        return InstanceAwareApp(create_app(settings), settings)
+    except (psycopg.Error, InstanceError, OSError) as exc:
+        if sys.platform != "win32" or not settings.database_url:
+            raise
+        logging.getLogger(__name__).warning(
+            "PostgreSQL startup failed (%s). LightHouse is starting in basic mode; run lh database status.",
+            type(exc).__name__,
+        )
+        basic_settings = replace(settings, database_url="", database_unavailable=True)
+        return InstanceAwareApp(create_app(basic_settings), basic_settings)
+
+
 def main() -> None:
     import uvicorn
 
     settings = Settings.from_env()
-    app = InstanceAwareApp(create_app(settings), settings)
+    if sys.platform == "win32":
+        os.environ.setdefault("PGCONNECT_TIMEOUT", "5")
+    app = create_instance_app(settings)
     uvicorn.run(app, host=settings.host, port=settings.port)
 
 

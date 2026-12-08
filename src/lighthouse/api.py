@@ -112,13 +112,21 @@ def create_app(
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise HTTPException(status_code=401, detail="invalid operator credential")
 
+    def database_required(feature: str) -> HTTPException:
+        message = f"{feature} requires PostgreSQL. {settings.database_status()['next_step']}"
+        return HTTPException(status_code=409, detail=message)
+
     def require_memory():
         if memory is None:
+            if not settings.database_url:
+                raise database_required("Memory Fabric")
             raise HTTPException(status_code=409, detail="Memory Fabric is not configured")
         return memory
 
     def require_agent_bus():
         if agent_bus is None:
+            if not settings.database_url:
+                raise database_required("Agent Bus")
             raise HTTPException(status_code=409, detail="Agent Bus is not configured")
         return agent_bus
 
@@ -152,10 +160,16 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
+    @app.get("/v1/admin/database", dependencies=[Depends(require_operator)])
+    def database_status() -> dict[str, Any]:
+        return settings.database_status()
+
     @app.post("/v1/admin/migrate", dependencies=[Depends(require_operator)])
     def migrate() -> dict[str, bool]:
         migrate_fn = getattr(repository, "migrate", None)
         if not callable(migrate_fn):
+            if not settings.database_url:
+                raise database_required("Database migration")
             raise HTTPException(status_code=409, detail="repository has no migration interface")
         migrate_fn(migration_sql())
         return {"ok": True}
@@ -179,6 +193,8 @@ def create_app(
 
     @app.post("/v1/targets", dependencies=[Depends(require_operator)])
     def create_target(payload: TargetCreate) -> dict[str, Any]:
+        if payload.kind == TargetKind.DATA and not settings.database_url:
+            raise database_required("Data targets")
         config = validate_target_config(payload.kind, payload.config)
         return _target_dict(
             repository.create_target(
@@ -213,7 +229,7 @@ def create_app(
     @app.get("/v1/workspaces", dependencies=[Depends(require_operator)])
     def list_workspaces() -> dict[str, Any]:
         items = [_workspace_dict(item) for item in repository.list_workspaces()]
-        return {"items": items, "count": len(items)}
+        return {"items": items, "count": len(items), "database_mode": settings.database_mode}
 
     @app.post("/v1/operations", dependencies=[Depends(require_operator)])
     def create_operation(payload: OperationCreate) -> dict[str, Any]:

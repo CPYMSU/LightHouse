@@ -136,13 +136,12 @@ def test_windows_dpapi_round_trip(tmp_path, monkeypatch):
     assert secrets.keychain_get(service) is None
 
 
-def test_windows_installer_sequences_database_application_and_service():
+def test_windows_installer_sequences_application_and_service_without_postgres():
     script = Path("install-windows.ps1").read_text(encoding="utf-8")
     assert "$MyInvocation.MyCommand.Path" not in script
-    assert "install-windows-database.ps1" in script
+    assert "install-windows-database.ps1" not in script
     assert "install-windows-core.ps1" in script
     assert "install-windows-service.ps1" in script
-    assert script.index("-Stage Prepare") < script.index("-Stage Install")
     assert script.index("-Stage Install") < script.index("-Stage Finalize")
     assert "LIGHTHOUSE_BOOTSTRAP_VALIDATE" in script
     assert "powershell.exe" in script
@@ -165,7 +164,8 @@ def test_windows_application_core_never_starts_service_or_waits_for_health():
     assert "Wait-ApiHealth" not in script
     assert "Windows DPAPI" in script
     assert "Model API key" in script
-    assert "database preparation did not provide database_url" in script
+    assert "database preparation did not provide database_url" not in script
+    assert "press Enter to set up later" in script
 
 
 def test_windows_service_installer_owns_health_and_diagnostics():
@@ -182,7 +182,7 @@ def test_windows_service_installer_owns_health_and_diagnostics():
     assert "RedirectStandardOutput" in script
     assert "RedirectStandardError" in script
     assert "& '$escapedPython' -m lighthouse.server *>>" not in script
-    assert "migrate" in script
+    assert "& $LhExe migrate" not in script
     assert "doctor" in script
 
 
@@ -202,4 +202,7 @@ def test_windows_uninstaller_only_stops_managed_database():
     script = Path("uninstall-windows.ps1").read_text(encoding="utf-8")
     assert "database_managed" in script
     assert "pg_ctl.exe" in script
+    assert "if (-not $managedConfig -and -not $KeepConfig)" in script
+    assert "Read-ManagedDatabaseConfig (Join-Path $postgresRoot 'managed.json')" in script
+    assert "LightHouse preserved the installation directory" in script
     assert "External PostgreSQL installations and databases were left untouched" in script

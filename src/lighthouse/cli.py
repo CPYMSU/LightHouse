@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from .local_service import recover_local_service
+from .instances import base_config_path
 
 
 def _error_text(value: Any) -> str:
@@ -49,7 +50,7 @@ def config_path(args) -> Path:
     return Path(
         args.config
         or os.environ.get("LIGHTHOUSE_CONFIG")
-        or Path.home() / ".lighthouse" / "config.json"
+        or base_config_path()
     ).expanduser()
 
 
