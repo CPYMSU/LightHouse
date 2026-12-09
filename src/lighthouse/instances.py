@@ -282,20 +282,29 @@ def ensure_managed_database(config: dict[str, Any]) -> None:
     if not executable.is_file() or not (data_dir / "PG_VERSION").is_file():
         raise InstanceError("managed PostgreSQL runtime is missing")
     flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
-    status = subprocess.run(
-        [str(executable), "status", "-D", str(data_dir)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-        creationflags=flags,
-    )
+
+    def run_pg_ctl(arguments: list[str], timeout: int) -> subprocess.CompletedProcess:
+        # The PostgreSQL server can inherit pg_ctl's handles and keep a pipe open.
+        try:
+            return subprocess.run(
+                [str(executable), *arguments],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                creationflags=flags,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise InstanceError(f"pg_ctl {arguments[0]} timed out; see the LightHouse postgres.log") from exc
+
+    status = run_pg_ctl(["status", "-D", str(data_dir)], timeout=5)
     if status.returncode == 0:
         return
     log_path = lighthouse_home() / "logs" / "postgres.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    start = subprocess.run(
+    start = run_pg_ctl(
         [
-            str(executable),
             "start",
             "-D",
             str(data_dir),
@@ -307,16 +316,10 @@ def ensure_managed_database(config: dict[str, Any]) -> None:
             "15",
             "-w",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        creationflags=flags,
+        timeout=20,
     )
     if start.returncode != 0:
-        raise InstanceError(f"failed to start the shared LightHouse PostgreSQL kernel: {(start.stdout or '').strip()}")
+        raise InstanceError(f"pg_ctl start exited with code {start.returncode}; see {log_path}")
 
 
 def _base_instance_config() -> dict[str, Any]:
