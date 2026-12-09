@@ -37,8 +37,9 @@ def terminal_view(config: dict[str, Any]) -> str:
     return "detailed" if value == "detailed" else "simple"
 
 
-def _terminal_for_config(config: dict[str, Any]) -> ObservatoryTerminal:
+def _terminal_for_config(config: dict[str, Any], *, console=None) -> ObservatoryTerminal:
     return ObservatoryTerminal(
+        console=console,
         observe_mode=observe_mode(config),
         compact=terminal_view(config) == "simple",
     )
@@ -295,7 +296,8 @@ def run_task(
         _path, config = base._config()
     selected_intensity = normalize_intensity(intensity or work_intensity(config))
     policy = resolve_intensity(selected_intensity)
-    ui = ui or _terminal_for_config(config)
+    if ui is None or not hasattr(ui, "set_observe_mode"):
+        ui = _terminal_for_config(config, console=ui.console if ui is not None else None)
     compact = terminal_view(config) == "simple"
     ui.set_observe_mode(observe_mode(config), announce=False)
     client = client or base._client(config)

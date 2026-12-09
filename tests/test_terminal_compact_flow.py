@@ -100,9 +100,9 @@ def terminal_flow(tmp_path, monkeypatch):
         prompts = iter((*lines, "/exit"))
 
         class ScriptedTerminal(terminal_class):
-            def __init__(self, **kwargs):
+            def __init__(self, console=None, **kwargs):
                 super().__init__(
-                    console=Console(file=stream, color_system=None, force_terminal=True, width=115),
+                    console=console or Console(file=stream, color_system=None, force_terminal=True, width=115),
                     **kwargs,
                 )
 
@@ -132,6 +132,15 @@ def test_default_terminal_prints_one_answer_and_keeps_workspace_binding(terminal
     assert len(api.workspaces) == 1
     start = next(payload for method, path, payload in api.calls if method == "POST" and path == "/v1/agent/runs")
     assert start["workspace_id"] == "workspace-1"
+
+
+def test_one_off_task_uses_the_same_compact_view(terminal_flow, capsys, monkeypatch):
+    for name in ("run_task", "interactive", "_scan_memory", "_drive_run"):
+        monkeypatch.setattr(terminal, name, getattr(terminal, name))
+    assert terminal_v4.main(["Read once"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("Answer for Read once.") == 1
+    assert "RECEIPT-BACKED" not in output
 
 
 def test_view_switches_live_and_restores_saved_preference(terminal_flow):
