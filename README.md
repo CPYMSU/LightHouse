@@ -1,4 +1,4 @@
-# LightHouse OS 1.2
+# LightHouse OS
 
 LightHouse is an autonomous PostgreSQL-first AI operating terminal. The main AI is
 the highest-level decision maker: it understands the conversation, acts directly,
