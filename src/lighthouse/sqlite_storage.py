@@ -409,7 +409,7 @@ class SQLiteAgentStore:
     def list_conversations(self, *, actor, workspace_id, limit=50):
         with self.database.connect() as conn:
             rows = conn.execute(
-                "SELECT c.*, MAX(r.sequence) AS last_sequence, COUNT(r.run_id) AS run_count FROM lh_conversations c JOIN lh_conversation_runs r ON c.id=r.conversation_id WHERE c.actor=? AND c.workspace_id=? GROUP BY c.id ORDER BY last_sequence DESC LIMIT ?",
+                "SELECT c.*, MAX(r.sequence) AS last_sequence, COUNT(r.run_id) AS run_count,                 (SELECT cr.run_id FROM lh_conversation_runs cr WHERE cr.conversation_id=c.id ORDER BY cr.sequence DESC LIMIT 1) AS last_run_id,                 (SELECT json_extract(lr.payload,'$.task') FROM lh_runs lr JOIN lh_conversation_runs cr ON lr.id=cr.run_id WHERE cr.conversation_id=c.id ORDER BY cr.sequence DESC LIMIT 1) AS last_task                 FROM lh_conversations c JOIN lh_conversation_runs r ON c.id=r.conversation_id                 WHERE c.actor=? AND c.workspace_id=? GROUP BY c.id ORDER BY last_sequence DESC LIMIT ?",
                 (actor, workspace_id, max(1,min(200,int(limit))))).fetchall()
             return [dict(row) for row in rows]
 

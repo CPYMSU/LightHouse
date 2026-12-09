@@ -102,7 +102,7 @@ function Wait-ApiHealth([int]$Seconds) {
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/healthz" -TimeoutSec 2
             if ($health.status -eq 'ok' -and $health.instance_id -eq 'default') {
-                if (-not $ExpectBasic -or $health.database_mode -eq 'basic') { return $true }
+                if (-not $ExpectBasic -or $health.database_mode -in @('sqlite', 'basic')) { return $true }
             }
         }
         catch { }
@@ -284,7 +284,7 @@ if (-not (Wait-ApiHealth 20)) {
 
 if (-not (Wait-ApiHealth 45)) {
     Show-StartupDiagnostics $InstallRoot $includePostgresDiagnostics
-    $modeRequirement = if ($ExpectBasic) { ' in basic mode' } else { '' }
+    $modeRequirement = if ($ExpectBasic) { ' in local mode' } else { '' }
     Fail "LightHouse did not become healthy on port $ApiPort$modeRequirement after Scheduled Task and direct-start checks"
 }
 

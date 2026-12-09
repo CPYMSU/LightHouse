@@ -79,7 +79,7 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
         self._conversation_for_run: dict[str, str] = {}
         self._conversation_lock = RLock()
         self._desktop_path = local_desktop_path()
-        self.local_history = repository.store if isinstance(repository.store, SQLiteAgentStore) else None
+        self.local_history = repository.store if isinstance(getattr(repository, "store", None), SQLiteAgentStore) else None
 
     def _hydrate_conversation(self, run_id: str) -> str | None:
         if self.local_history is None:

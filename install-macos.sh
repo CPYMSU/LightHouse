@@ -101,59 +101,14 @@ elif [[ -x /usr/local/bin/brew ]]; then
 fi
 command -v brew >/dev/null 2>&1 || fail "Homebrew installation did not become available"
 
-say "Installing Python 3.12, PostgreSQL 16 and Git"
+say "Installing Python 3.12 and Git (SQLite is embedded)"
 brew list python@3.12 >/dev/null 2>&1 || brew install python@3.12 </dev/null
-brew list postgresql@16 >/dev/null 2>&1 || brew install postgresql@16 </dev/null
 brew list git >/dev/null 2>&1 || brew install git </dev/null
 
 PYTHON="$(brew --prefix python@3.12)/bin/python3.12"
-PG_BIN="$(brew --prefix postgresql@16)/bin"
 BREW_PREFIX="$(brew --prefix)"
-PG_DATA="$BREW_PREFIX/var/postgresql@16"
-PG_LOG="$LOG_DIR/postgresql.log"
 mkdir -p "$INSTALL_ROOT" "$LOG_DIR" "$HOME/Library/LaunchAgents"
 chmod 700 "$INSTALL_ROOT"
-
-postgres_ready() {
-  "$PG_BIN/pg_isready" -h 127.0.0.1 -p 5432 >/dev/null 2>&1
-}
-
-wait_for_postgres() {
-  local attempts="${1:-30}" attempt
-  for ((attempt = 0; attempt < attempts; attempt++)); do
-    postgres_ready && return 0
-    sleep 1
-  done
-  return 1
-}
-
-start_postgres_with_recovery() {
-  if postgres_ready; then
-    say "PostgreSQL is already ready"
-    return 0
-  fi
-
-  if brew services start postgresql@16 >/dev/null 2>&1 </dev/null; then
-    wait_for_postgres 30 && return 0
-  fi
-
-  say "PostgreSQL service startup issue detected; repairing automatically"
-  brew services stop postgresql@16 >/dev/null 2>&1 </dev/null || true
-  launchctl bootout "gui/$(id -u)/homebrew.mxcl.postgresql@16" >/dev/null 2>&1 || true
-  brew services cleanup >/dev/null 2>&1 || true
-
-  if brew services start postgresql@16 >/dev/null 2>&1 </dev/null; then
-    wait_for_postgres 30 && return 0
-  fi
-
-  if [[ -f "$PG_DATA/PG_VERSION" ]]; then
-    say "Homebrew service registration is unavailable; starting PostgreSQL directly"
-    "$PG_BIN/pg_ctl" -D "$PG_DATA" -l "$PG_LOG" start >/dev/null 2>&1 || true
-    wait_for_postgres 30 && return 0
-  fi
-
-  return 1
-}
 
 SHELLENV_LINE="eval \"\$($BREW_PREFIX/bin/brew shellenv)\""
 touch "$HOME/.zprofile"
@@ -161,18 +116,8 @@ if ! grep -Fqx "$SHELLENV_LINE" "$HOME/.zprofile"; then
   printf '\n%s\n' "$SHELLENV_LINE" >> "$HOME/.zprofile"
 fi
 
-say "Starting the shared local PostgreSQL Data and Memory Kernel"
-if ! start_postgres_with_recovery; then
-  printf '\nPostgreSQL could not be started automatically. Existing database files were not modified.\n' >&2
-  printf 'Diagnostic log: %s\n' "$PG_LOG" >&2
-  [[ -s "$PG_LOG" ]] && tail -n 80 "$PG_LOG" >&2 || true
-  fail "PostgreSQL did not become ready"
-fi
-say "PostgreSQL is ready"
-if ! "$PG_BIN/psql" -h 127.0.0.1 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='lighthouse'" | grep -q 1; then
-  "$PG_BIN/createdb" -h 127.0.0.1 lighthouse
-fi
-DATABASE_URL="postgresql://$(id -un)@127.0.0.1:5432/lighthouse"
+# Preserve an existing configured database. New installations use SQLite.
+DATABASE_URL="${LIGHTHOUSE_DATABASE_URL:-}"
 
 say "Downloading LightHouse"
 if [[ -d "$APP_DIR/.git" ]]; then
@@ -264,9 +209,10 @@ if value.get('model_key_source') != 'saved':
         keychain_set(MODEL_KEY_SERVICE, key)
 value.setdefault('model_json_mode', True)
 port = int(sys.argv[3])
+if sys.argv[2]:
+    value['database_url'] = sys.argv[2]
 value.update({
     'url': f'http://127.0.0.1:{port}',
-    'database_url': sys.argv[2],
     'actor': os.environ.get('USER') or 'operator',
     'host': '127.0.0.1',
     'port': port,
@@ -292,7 +238,7 @@ cat > "$PLIST" <<PLIST
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>$HOME</string>
-    <key>PATH</key><string>$VENV_DIR/bin:$PG_BIN:$BREW_PREFIX/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PATH</key><string>$VENV_DIR/bin:$BREW_PREFIX/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>LIGHTHOUSE_CONFIG</key><string>$CONFIG_FILE</string>
     <key>LIGHTHOUSE_INSTANCE_ID</key><string>default</string>
   </dict>
@@ -343,11 +289,8 @@ if ! start_lighthouse_service_with_recovery; then
   fail "LightHouse did not become healthy; inspect $LOG_DIR/server-error.log"
 fi
 
-if ! MIGRATE_OUTPUT="$("$BREW_PREFIX/bin/lh" migrate 2>&1)"; then
-  [[ -n "$MIGRATE_OUTPUT" ]] && printf '%s\n' "$MIGRATE_OUTPUT" >&2
-  show_server_logs
-  fail "LightHouse database migration failed"
-fi
+# The API initializes the selected storage at startup.
+# A failed optional PostgreSQL server must not abort an otherwise healthy local install.
 if ! "$BREW_PREFIX/bin/lh" doctor; then
   show_server_logs
   fail "LightHouse diagnostics did not pass"

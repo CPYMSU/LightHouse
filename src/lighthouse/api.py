@@ -170,6 +170,9 @@ def create_app(
 
     @app.post("/v1/admin/migrate", dependencies=[Depends(require_operator)])
     def migrate() -> dict[str, bool]:
+        if settings.database_mode == "sqlite":
+            # SQLite schema is initialized transactionally during startup.
+            return {"ok": True}
         migrate_fn = getattr(repository, "migrate", None)
         if not callable(migrate_fn):
             if not settings.database_url:
@@ -237,6 +240,7 @@ def create_app(
             "items": items,
             "count": len(items),
             "database_mode": settings.database_mode,
+            "storage_warning": settings.database_status()["next_step"] if (settings.database_unavailable or settings.sqlite_unavailable) else None,
             "agent_engine": settings.basic_engine if not settings.database_url else "native",
         }
 

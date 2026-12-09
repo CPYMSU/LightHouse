@@ -5,6 +5,7 @@ import getpass
 import os
 import shlex
 import sys
+from urllib.parse import urlencode
 from typing import Any
 
 from . import cli as legacy
@@ -69,7 +70,8 @@ def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
             "/interrupt [ID]  Stop an OpenCode run\n"
             "/login  Choose a model provider and model\n"
             "/model-key  Replace the model API key\n"
-            "/database  Check PostgreSQL setup\n"
+            "/database  Check storage and optional PostgreSQL\n"
+        "/history [query]  Find saved local runs\n"
             "/exit  Close LightHouse",
             tone="cyan",
         )
@@ -85,7 +87,8 @@ def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
         "/cognition  Show the latest Run state\n"
         "/steer <direction>  Give the latest Run new direction\n"
         "/auto on|off  Enable or hide Run-wide authorization at the first action\n"
-        "/database  Check PostgreSQL setup\n"
+        "/database  Check storage and optional PostgreSQL\n"
+        "/history [query]  Find saved local runs\n"
         "/login  Choose a model provider and model\n"
         "/model-key  Replace the model API key",
         tone="cyan",
@@ -108,7 +111,7 @@ def set_auto_mode(
     config[AUTO_MODE_KEY] = bool(enabled)
     base._save(config)
     if ui is not None:
-        scope = "conversation" if config.get("active_database_mode") == "basic" else "run"
+        scope = "conversation" if config.get("active_database_mode") in {"basic", "sqlite"} else "run"
         ui.notice(
             "AUTO MODE",
             (
@@ -167,7 +170,7 @@ def _auto_command(
 ) -> None:
     requested = str(argument or "status").strip().lower()
     if requested in {"", "status"}:
-        scope = "this conversation" if config.get("active_database_mode") == "basic" else "this run"
+        scope = "this conversation" if config.get("active_database_mode") in {"basic", "sqlite"} else "this run"
         ui.notice(
             "AUTO MODE",
             (
@@ -313,6 +316,9 @@ def run_task(
     with ui.busy("Opening workspace" if compact else "WORKSPACE / RESOLVE KERNELS + COGNITIVE FIELD"):
         base.ensure_workspace(client, config, project_path or Path.cwd())
     durable._scan_memory(client, config, ui)
+    if config.get("active_storage_warning") and not config.get("storage_warning_shown"):
+        ui.notice("Storage", str(config["active_storage_warning"]), tone="amber")
+        config["storage_warning_shown"] = True
     actor = str(config.get("actor") or getpass.getuser())
     if not compact:
         ui.task_banner(task)
@@ -413,9 +419,14 @@ def interactive() -> int:
         base.ensure_workspace(client, config, current_project)
     durable._scan_memory(client, config, ui)
     base._redraw(ui, config)
+    if config.get("active_storage_warning"):
+        ui.notice("Storage", str(config["active_storage_warning"]), tone="amber")
+        config["storage_warning_shown"] = True
     if terminal_view(config) == "detailed":
-        if config.get("active_database_mode") == "basic":
-            ui.notice("BASIC MODE", "Runs are temporary. Open /database for PostgreSQL status and setup.", tone="cyan")
+        if config.get("active_database_mode") == "sqlite":
+            ui.notice("LOCAL MODE", "SQLite saves conversation and operation history. Open /database for storage options.", tone="cyan")
+        elif config.get("active_database_mode") == "basic":
+            ui.notice("TEMPORARY MODE", "Native runs are temporary. Open /database for storage options.", tone="amber")
         _auto_command("status", config=config, ui=ui)
         _observe_command("status", config=config, ui=ui)
         _intensity_command("status", config=config, ui=ui)
@@ -530,7 +541,7 @@ def interactive() -> int:
             conversation_id = config.get("conversation_id")
             if (
                 argument.lower() in {"off", "disable", "disabled", "0", "false"}
-                and conversation_id and config.get("active_database_mode") == "basic"
+                and conversation_id and config.get("active_database_mode") in {"basic", "sqlite"}
             ):
                 try:
                     client.request(
@@ -562,6 +573,21 @@ def interactive() -> int:
             base._redraw(ui, config)
         elif line == "/doctor":
             base.doctor(ui=ui, config=config)
+        elif line == "/history" or line.startswith("/history "):
+            try:
+                q = line[len("/history"):].strip()
+                params = urlencode({"workspace_id": config["workspace"], "actor": str(config.get("actor") or getpass.getuser()), "q": q, "limit": 30})
+                result = client.request("GET", "/v1/local/history?" + params)
+                rows = []
+                for item in result.get("items", []):
+                    run = item.get("run") or {}
+                    run_id = run.get("id") or item.get("last_run_id")
+                    label = str(run.get("task") or item.get("last_task") or "Conversation").replace("\n", " ")[:120]
+                    if run_id:
+                        rows.append(f"{run_id}  {label}")
+                ui.notice("Saved local runs", "\n".join(rows) + "\nUse /resume RUN_ID to reopen." if rows else "No matching runs.", tone="cyan")
+            except legacy.CLIError as exc:
+                ui.error(str(exc))
         elif line == "/database":
             try:
                 database = client.request("GET", "/v1/admin/database")

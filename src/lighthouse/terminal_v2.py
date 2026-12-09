@@ -17,7 +17,7 @@ def _scan_memory(
     *,
     force: bool = False,
 ) -> dict[str, Any] | None:
-    if not force and config.get("active_database_mode") == "basic":
+    if config.get("active_database_mode") in {"basic", "sqlite"}:
         return None
     workspace = str(config.get("workspace") or "")
     if not workspace or (not force and config.get("memory_scanned_workspace") == workspace):
