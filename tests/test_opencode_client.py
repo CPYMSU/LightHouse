@@ -23,6 +23,7 @@ def test_client_uses_pinned_v2_routes_and_payloads(tmp_path):
         (200, {"version": "2.5.0", "pid": 123}),
         (200, {"data": session}),
         (200, {"data": session}),
+        (200, {"data": session}),
         (200, {"data": {"ses_test": {"type": "running"}}}),
         (200, {"data": {"id": "msg_demo", "type": "user"}}),
         (200, {"data": [{"type": "assistant"}, {"type": "user"}], "cursor": {}}),
@@ -51,6 +52,7 @@ def test_client_uses_pinned_v2_routes_and_payloads(tmp_path):
             tmp_path, "Demo", [role_rule], provider_id="example", model_id="example/model",
         ) == session
         assert client.session("ses_test") == session
+        assert client.update_session_permissions("ses_test", [role_rule]) is None
         assert client.active_sessions() == {"ses_test": {"type": "running"}}
         assert client.prompt(
             "ses_test", "hello", resume=False, message_id="msg_demo",
@@ -70,6 +72,7 @@ def test_client_uses_pinned_v2_routes_and_payloads(tmp_path):
             "permissions": [role_rule], "model": {"providerID": "example", "id": "example/model"},
         }, {}),
         ("GET", "/api/session/ses_test", None, {}),
+        ("PATCH", "/api/session/ses_test", {"permissions": [role_rule]}, {}),
         ("GET", "/api/session/active", None, {}),
         ("POST", "/api/session/ses_test/prompt", {"text": "hello", "resume": False, "id": "msg_demo"}, {}),
         ("GET", "/api/session/ses_test/message", None, {"limit": "200", "order": "desc"}),

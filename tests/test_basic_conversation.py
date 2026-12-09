@@ -1,6 +1,9 @@
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from pathlib import Path, PurePosixPath
 
 from fastapi.testclient import TestClient
+import httpx
 
 from lighthouse import bootstrap, server
 from lighthouse.config import Settings
@@ -43,6 +46,50 @@ def _use_model(monkeypatch, model):
         original(self, repository, kernel, model, settings)
 
     monkeypatch.setattr(bootstrap.BasicAgentRuntime, "__init__", use_model)
+
+
+def test_basic_today_news_retrieves_and_cites_public_sources_without_confirmation(tmp_path, monkeypatch):
+    source = "https://news.google.com/rss/articles/today-fixture"
+    publication_time = format_datetime(datetime.now(timezone.utc), usegmt=True)
+
+    def respond(request):
+        assert request.method == "GET"
+        assert request.url.host == "news.google.com"
+        assert request.url.params["hl"] == "zh-TW"
+        return httpx.Response(200, text=(
+            "<rss><channel><item><title>今日報導</title>"
+            f"<link>{source}</link><pubDate>{publication_time}</pubDate>"
+            "<source>測試新聞社</source></item></channel></rss>"
+        ))
+
+    class Model:
+        def decide(self, *, system_prompt, state):
+            assert "For today's news" in system_prompt
+            observations = [step for step in state["steps"] if step["kind"] == "observation"]
+            if not observations:
+                return AgentDecision(
+                    kind="tool", capability="research.news.search.v1", arguments={"edition": "zh-TW"},
+                    reason="current public news",
+                )
+            receipt = observations[0]["payload"]["receipt"]
+            assert receipt["ok"]
+            [article] = receipt["result"]["results"]
+            assert article["publisher"] == "測試新聞社"
+            assert article["published_at"]
+            return AgentDecision(kind="final", message=f"[今日報導]({article['url']})", reason="verified source")
+
+    executor = bootstrap.ResearchExecutor
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(bootstrap, "ResearchExecutor", lambda: executor(http))
+        _use_model(monkeypatch, Model())
+        with TestClient(server.create_instance_app(SETTINGS)) as client:
+            workspace = _workspace(client, tmp_path)
+            result = _post(client, "/v1/agent/runs", {
+                "workspace_id": workspace["id"], "actor": "operator", "task": "你可以幫我查一下今天的新聞嗎",
+            })
+    assert result["run"]["status"] == "succeeded", result["run"]["final_message"]
+    assert result["pending_operation"] is None
+    assert source in result["run"]["final_message"]
 
 
 def test_basic_next_prompt_opens_the_file_from_its_once_approved_write(tmp_path, monkeypatch):

@@ -144,6 +144,13 @@ class OpenCodeClient:
             raise OpenCodeClientError("OpenCode returned a different session.")
         return value
 
+    def update_session_permissions(self, session_id: str, permissions: list[dict[str, Any]]) -> None:
+        session_id = _route_id(session_id, "ses")
+        self._request(
+            "PATCH", f"/api/session/{session_id}", "update the session permissions",
+            json={"permissions": permissions},
+        )
+
     def active_sessions(self) -> dict[str, Any]:
         action = "list active sessions"
         return self._result(self._request("GET", "/api/session/active", action), action)

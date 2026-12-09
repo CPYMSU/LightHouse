@@ -8,8 +8,8 @@ RESEARCH_CAPABILITIES: tuple[Capability, ...] = (
         tool_name="research.web.search.v1",
         command="research web search",
         description=(
-            "Search the public web for current design, engineering, standards or implementation evidence. "
-            "This is a read-only research primitive; the main AI decides whether and how to use its results."
+            "Search the public web for current information and return source links and snippets. "
+            "Send only the public search terms needed for the user's request."
         ),
         kernel=KernelMode.SYSTEM,
         executor="research",
@@ -20,6 +20,27 @@ RESEARCH_CAPABILITIES: tuple[Capability, ...] = (
         aliases=("web research", "search current designs", "研究成熟設計", "網頁研究"),
         arguments={
             "query": {"type": "string", "required": True},
+            "max_results": {"type": "integer", "required": False},
+        },
+    ),
+    Capability(
+        tool_name="research.news.search.v1",
+        command="research news search",
+        description=(
+            "Find public news published in the last 24 hours, with publisher, publication time, and source link. "
+            "Omit query for top headlines, or provide public keywords for a specific topic. "
+            "Choose an edition from en-US, en-AU, en-GB, zh-TW, zh-HK, or ja-JP."
+        ),
+        kernel=KernelMode.SYSTEM,
+        executor="research",
+        operation="news_search",
+        risk=Risk.LOW,
+        confirmation=ConfirmationMode.DIRECT,
+        writes=False,
+        aliases=("today's news", "latest headlines", "news search", "今天的新聞", "今日新聞", "最新新聞", "今天的新闻"),
+        arguments={
+            "query": {"type": "string", "required": False},
+            "edition": {"type": "string", "required": False},
             "max_results": {"type": "integer", "required": False},
         },
     ),
