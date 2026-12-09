@@ -21,17 +21,17 @@ def test_windows_uses_saved_database_only_after_explicit_activation(monkeypatch)
     local = {"platform": "windows"}
     monkeypatch.setattr(config, "local_config", lambda: local)
 
-    assert Settings.from_env().database_mode == "basic"
+    assert Settings.from_env().database_mode == "sqlite"
     monkeypatch.setenv("LIGHTHOUSE_DATABASE_URL", "postgresql://another")
-    assert Settings.from_env().database_mode == "basic"
+    assert Settings.from_env().database_mode == "sqlite"
     local.update(database_url="postgresql://private", database_managed=True)
     legacy = Settings.from_env()
-    assert legacy.database_mode == "basic"
+    assert legacy.database_mode == "sqlite"
     assert not legacy.database_managed
     assert legacy.database_status()["configured"]
     assert "--existing" in legacy.database_status()["next_step"]
     local["database_enabled"] = False
-    assert Settings.from_env().database_mode == "basic"
+    assert Settings.from_env().database_mode == "sqlite"
 
     local["database_enabled"] = True
     settings = Settings.from_env()

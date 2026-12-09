@@ -170,7 +170,7 @@ def _health(url: str) -> dict[str, Any] | None:
 
 def _require_healthy_service(url: str) -> dict[str, Any]:
     health = _health(url)
-    if health and health.get("runtime_id") and health.get("database_mode") in ("basic", "postgres"):
+    if health and health.get("runtime_id") and health.get("database_mode") in ("basic", "sqlite", "postgres"):
         return health
     raise DatabaseSetupError(
         "Start the default LightHouse API and check `lh doctor` before enabling PostgreSQL."
@@ -225,7 +225,7 @@ def _start_service(url: str, *, mode: str | None, previous_runtime: str | None =
         if health and health.get("runtime_id") and health["runtime_id"] != previous_runtime:
             if mode is None or health.get("database_mode") == mode:
                 return health
-            raise DatabaseSetupError("LightHouse restarted in basic mode. Check the LightHouse server log for the PostgreSQL error.")
+            raise DatabaseSetupError("LightHouse restarted in basic mode or SQLite instead of PostgreSQL. Check the server log.")
         time.sleep(0.25)
     raise DatabaseSetupError("LightHouse did not become healthy after the scheduled task restarted.")
 

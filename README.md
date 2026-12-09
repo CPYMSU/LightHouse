@@ -1,12 +1,16 @@
 # LightHouse OS
 
-LightHouse is an autonomous PostgreSQL-first AI operating terminal. The main AI is
+LightHouse is an autonomous, local-first AI operating terminal. The main AI is
 the highest-level decision maker: it understands the conversation, acts directly,
 delegates to specialist Agents, waits for results, works in parallel, reviews them
 later, or combines these strategies without a fixed workflow.
 
 The system provides tools, context, evidence and safe execution primitives. It does
 not replace the main AI's semantic judgment with keyword routing or mandatory steps.
+
+## Local storage by default
+
+New installations use embedded SQLite without installing or starting a database server. Local workspaces, native runs, conversation history, operation events and receipts persist in `~/.lighthouse/data/lighthouse.sqlite3`. OpenCode retains its own session engine and indexes new runs in local storage. Use `/history [query]` and `/resume RUN_ID`, `lh database status`, or `lh database backup [PATH]`. PostgreSQL remains the optional advanced backend for Memory Fabric, neuron learning, Agent Bus, business-data targets and Massive Build; those services are not yet ported to SQLite. See [Local SQLite storage](docs/SQLITE_LOCAL.md).
 
 ## Architecture
 
@@ -241,7 +245,7 @@ The Kernel validates reality and authority. It does not decide what the user mea
 
 ## Multi-instance Kernel
 
-Multiple local LightHouse instances share one PostgreSQL Data, Memory, Neuron, Tool,
+In PostgreSQL mode, multiple local LightHouse instances share one PostgreSQL Data, Memory, Neuron, Tool,
 Agent and Massive Build state while keeping separate ports, project bindings, logs and
 conversation pointers. Database migrations are serialized with a PostgreSQL advisory
 transaction lock.
@@ -268,7 +272,7 @@ curl --http1.1 --fail --location --silent --show-error \
 
 After the first script is received, the installer downloads to a temporary file,
 validates its Bash syntax, and automatically retries both GitHub raw and API hosts.
-It also repairs stale PostgreSQL and LightHouse launchd state. When `lh` later finds
+It repairs stale LightHouse launchd state without requiring PostgreSQL. When `lh` later finds
 that its configured loopback API is not listening, it wakes the platform service and
 retries the original request once.
 
@@ -285,7 +289,7 @@ LightHouse.
 The installers preserve PostgreSQL data, configuration and native secret storage
 during upgrades.
 
-Every Windows install or upgrade starts the local API in Basic mode. The installer
+Fresh Windows installs start the local API with embedded SQLite; upgrades retain an explicitly enabled PostgreSQL connection. The installer
 sets up OpenCode by default and reuses an existing verified managed copy. It
 respects an explicitly selected native engine or custom OpenCode executable.
 If OpenCode cannot be downloaded or verified, LightHouse starts with the native
@@ -299,7 +303,7 @@ options. Run `lh database install` to set up a private PostgreSQL cluster,
 `lh database install --existing` to enable a saved connection, or
 `lh database install --external` to use the `LIGHTHOUSE_DATABASE_URL` in your
 current PowerShell session. A successful selection applies across ordinary
-restarts. The next install or upgrade starts in basic mode again. See
+restarts and upgrades. If PostgreSQL cannot start, LightHouse falls back to independent local SQLite without migrating or deleting existing PostgreSQL data. See
 [Windows PostgreSQL setup](docs/WINDOWS_PRIVATE_DATABASE.md).
 
 ## Configure a model

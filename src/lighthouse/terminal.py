@@ -81,10 +81,10 @@ def _save(config: dict[str, Any]) -> None:
         return
     path, current = _config()
     # Other terminals can change the model profile or PostgreSQL settings.
-    value = {key: item for key, item in config.items() if key not in {"active_database_mode", "active_agent_engine"}}
+    value = {key: item for key, item in config.items() if key not in {"active_database_mode", "active_agent_engine", "active_storage_warning", "storage_warning_shown"}}
     for key in (
         "database_url", "database_enabled", "database_managed", "database_mode",
-        "database_port", "postgres_bin", "postgres_data_dir",
+        "database_port", "postgres_bin", "postgres_data_dir", "sqlite_path",
         "basic_engine", "opencode_binary",
         *_MODEL_PROFILE_KEYS,
     ):
@@ -521,6 +521,7 @@ def ensure_workspace(client: legacy.Client, config: dict[str, Any], project_path
             })
     workspace_response = client.request("GET", "/v1/workspaces")
     config["active_database_mode"] = workspace_response.get("database_mode")
+    config["active_storage_warning"] = workspace_response.get("storage_warning")
     config["active_agent_engine"] = workspace_response.get("agent_engine")
     workspaces = workspace_response.get("items", [])
     workspace = _named(workspaces, workspace_name)
@@ -540,7 +541,7 @@ def ensure_workspace(client: legacy.Client, config: dict[str, Any], project_path
 
 
 def _scan_memory(client: legacy.Client, config: dict[str, Any], ui: SwissTerminal, *, force: bool = False) -> dict[str, Any] | None:
-    if not force and config.get("active_database_mode") == "basic":
+    if config.get("active_database_mode") in {"basic", "sqlite"}:
         return None
     workspace = str(config.get("workspace") or "")
     if not workspace or (not force and config.get("memory_scanned_workspace") == workspace):

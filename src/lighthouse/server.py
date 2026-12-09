@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sys
+import sqlite3
 from typing import Any
 from uuid import uuid4
 
@@ -52,28 +53,30 @@ class InstanceAwareApp:
 
 
 def create_instance_app(settings: Settings) -> InstanceAwareApp:
+    log = logging.getLogger(__name__)
+    if settings.database_url:
+        try:
+            if settings.database_managed:
+                ensure_managed_database(local_config())
+            return InstanceAwareApp(create_app(settings), settings)
+        except (psycopg.Error, InstanceError, OSError) as exc:
+            log.warning("PostgreSQL startup failed (%s); trying local storage. Existing PostgreSQL data is unchanged.", type(exc).__name__)
+            settings = replace(settings, database_url="", database_managed=False, database_unavailable=True)
     try:
-        if settings.database_managed:
-            ensure_managed_database(local_config())
         return InstanceAwareApp(create_app(settings), settings)
-    except (psycopg.Error, InstanceError, OSError) as exc:
-        if sys.platform != "win32" or not settings.database_url:
+    except (sqlite3.Error, OSError) as exc:
+        if not settings.sqlite_path:
             raise
-        reason = str(exc) if isinstance(exc, InstanceError) else type(exc).__name__
-        logging.getLogger(__name__).warning(
-            "PostgreSQL startup failed (%s). LightHouse is starting in basic mode; run lh database status.",
-            reason,
-        )
-        basic_settings = replace(settings, database_url="", database_unavailable=True)
-        return InstanceAwareApp(create_app(basic_settings), basic_settings)
+        log.warning("SQLite startup failed (%s); using temporary mode without persistence. Existing database was not removed.", type(exc).__name__)
+        temporary = replace(settings, sqlite_path="", sqlite_unavailable=True)
+        return InstanceAwareApp(create_app(temporary), temporary)
 
 
 def main() -> None:
     import uvicorn
 
     settings = Settings.from_env()
-    if sys.platform == "win32":
-        os.environ.setdefault("PGCONNECT_TIMEOUT", "5")
+    os.environ.setdefault("PGCONNECT_TIMEOUT", "5")
     app = create_instance_app(settings)
     uvicorn.run(app, host=settings.host, port=settings.port)
 

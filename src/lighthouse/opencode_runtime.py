@@ -113,6 +113,7 @@ class OpenCodeAgentRuntime:
         self.native = native_runtime
         self.repository = native_runtime.repository
         self.kernel = native_runtime.kernel
+        self.local_history = getattr(native_runtime, "local_history", None)
         self.service = service
         self.poll_interval = poll_interval
         self.timeout = timeout
@@ -314,6 +315,10 @@ class OpenCodeAgentRuntime:
                 run_id=turn.run_id, task=task, workspace_id=workspace_id, actor=actor,
                 mode=mode, max_steps=max_steps, auto_confirm=False,
             )
+            if self.local_history is not None:
+                self.local_history.bind_external_conversation(
+                    run_id=turn.run_id, actor=actor, workspace_id=workspace_id, conversation_id=turn.conversation_id,
+                )
             if self._conversation_approved(turn):
                 self.repository.update_agent_run(turn.run_id, auto_confirm=True, auto_scope=self._public_approval(turn))
             self.repository.append_agent_step(turn.run_id, "run_created", {"engine": "opencode"})
@@ -367,6 +372,19 @@ class OpenCodeAgentRuntime:
             return None
         snapshot = json.loads(stored[0])
         saved = snapshot["run"]
+        # SQLite may already contain this run and a newer step journal. Do not
+        # append the checkpoint's history a second time or regress a terminal run.
+        existing_steps = None
+        if self.local_history is not None:
+            try:
+                existing = self.repository.get_agent_run(run_id)
+            except KeyError:
+                pass
+            else:
+                if (existing.actor, existing.workspace_id, existing.task) != (saved["actor"], saved["workspace_id"], saved["task"]):
+                    raise PermissionError("stored OpenCode run has a different binding")
+                saved = existing.public_dict()
+                existing_steps = self.repository.list_agent_steps(run_id)
         if expected_actor is not None and saved["actor"] != expected_actor:
             raise PermissionError("only the run actor may control this OpenCode run")
         workspace_key, profile = _unpack_binding(stored[2])
@@ -390,8 +408,19 @@ class OpenCodeAgentRuntime:
             run_id, status=status, final_message=saved["final_message"], execution_status=saved["execution_status"],
             response_status=saved["response_status"], goal_status=saved["goal_status"], warning=saved["warning"],
         )
-        for step in snapshot["steps"]:
-            self.repository.append_agent_step(run_id, step["kind"], step["payload"])
+        if self.local_history is not None:
+            try:
+                self.repository.get_workspace(saved["workspace_id"])
+            except KeyError:
+                # A pre-SQLite checkpoint used an ephemeral workspace ID. It remains
+                # explicitly resumable through OpenCode; do not misattribute history.
+                pass
+            else:
+                self.local_history.bind_external_conversation(run_id=run_id, actor=saved["actor"],
+                    workspace_id=saved["workspace_id"], conversation_id=turn.conversation_id)
+        for step in (snapshot["steps"] if existing_steps is None else existing_steps):
+            if existing_steps is None:
+                self.repository.append_agent_step(run_id, step["kind"], step["payload"])
             if step["kind"] in {"engine_permission_sending", "engine_permission"}:
                 request_id = step["payload"]["request_id"]
                 turn.handled_permissions.add(request_id)

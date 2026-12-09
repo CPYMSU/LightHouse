@@ -200,7 +200,7 @@ def test_windows_installer_sequences_application_and_service_without_postgres():
     assert "install-windows-core.ps1" in script
     assert "install-windows-service.ps1" in script
     assert script.index("-Stage Install") < script.index("-Stage Finalize")
-    assert "-Stage Finalize -ExpectBasic" in script
+    assert "-Stage Finalize" in script
     assert "LIGHTHOUSE_BOOTSTRAP_VALIDATE" in script
     assert "powershell.exe" in script
 
@@ -213,7 +213,7 @@ def test_windows_public_installer_refreshes_current_session_command_path():
     assert "Get-Command lh.cmd" in script
     assert script.count("Sync-LightHouseCommandPath") >= 3
     assert "LightHouse is ready. Run: lh" in script
-    assert script.index("-Stage Finalize -ExpectBasic") < script.index("with lh login.")
+    assert script.index("-Stage Finalize") < script.index("with lh login.")
 
 
 def test_windows_application_core_never_starts_service_or_waits_for_health():
@@ -241,10 +241,10 @@ def test_windows_application_installs_opencode_before_starting_service():
     assert "Fail " not in setup_block
 
 
-def test_windows_install_and_upgrade_start_with_database_disabled():
+def test_windows_fresh_install_uses_local_storage_and_upgrade_preserves_postgres():
     script = Path("install-windows-core.ps1").read_text(encoding="utf-8")
     assert "$Config = Read-JsonConfig $ConfigFile" in script
-    assert "$Config['database_enabled'] = $false\nSave-Config $ConfigFile $Config" in script
+    assert "if (-not $Config.ContainsKey('database_enabled')) { $Config['database_enabled'] = $false }" in script
     assert "LIGHTHOUSE_DATABASE_URL" not in script
     assert "$Config['database_url'] =" not in script
 
@@ -255,7 +255,7 @@ def test_windows_service_installer_owns_health_and_diagnostics():
     assert "Start-ScheduledTask" in script
     assert "Wait-ApiHealth 20" in script
     assert "Wait-ApiHealth 45" in script
-    assert "$health.database_mode -eq 'basic'" in script
+    assert "$health.database_mode -in @('sqlite', 'basic')" in script
     assert "if ($IncludePostgres) { $logNames += 'postgres.log' }" in script
     assert "startup-error.log" in script
     assert "startup-direct-error.log" in script

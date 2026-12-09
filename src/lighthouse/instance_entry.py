@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from .config import Settings
 from .database_setup import DatabaseSetupError, install_database
 from .instances import (
     InstanceError,
+    lighthouse_home,
     create_instance,
     instance_config,
     list_instances,
@@ -62,6 +64,8 @@ def _database(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="lh database", description="Check or enable optional PostgreSQL")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("status", help="show the active storage backend and available options")
+    backup = subparsers.add_parser("backup", help="make a consistent online SQLite backup")
+    backup.add_argument("destination", nargs="?")
     install = subparsers.add_parser("install", help="enable PostgreSQL on the default Windows installation")
     source = install.add_mutually_exclusive_group()
     source.add_argument("--existing", action="store_true", help="enable the saved PostgreSQL connection")
@@ -71,7 +75,22 @@ def _database(argv: list[str]) -> int:
         print("Preparing optional PostgreSQL. This may take a few minutes.", file=sys.stderr)
         return _print_json(install_database(external=args.external, existing=args.existing))
     _, config = base_terminal._config()
-    return _print_json(base_terminal._client(config).request("GET", "/v1/admin/database"))
+    status = base_terminal._client(config).request("GET", "/v1/admin/database")
+    if args.command == "backup":
+        if status.get("mode") != "sqlite":
+            raise CLIError("SQLite backup requires an active local SQLite instance.")
+        from .sqlite_storage import SQLiteDatabase
+        import sqlite3
+        settings = Settings.from_env()
+        if not settings.sqlite_path or not Path(settings.sqlite_path).is_file():
+            raise CLIError("The active local database file could not be located.")
+        target = args.destination or lighthouse_home() / "backups" / ("lighthouse-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".sqlite3")
+        try:
+            saved = SQLiteDatabase(settings.sqlite_path).backup(target)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise CLIError(f"SQLite backup failed: {type(exc).__name__}") from None
+        return _print_json({"ok": True, "backup": str(saved)})
+    return _print_json(status)
 
 
 def _engine(argv: list[str]) -> int:
@@ -97,7 +116,7 @@ def _engine(argv: list[str]) -> int:
     engine = "native" if args.command == "disable" else "opencode"
     updated = {**config, "basic_engine": engine}
     if engine == "opencode":
-        if status["database_mode"] != "basic":
+        if status["database_mode"] not in {"basic", "sqlite"}:
             raise CLIError("OpenCode currently runs in Basic mode. Start a Basic instance before enabling it.")
         if not status["model_configured"]:
             raise CLIError("Run lh login to configure a model before enabling OpenCode.")
@@ -220,6 +239,7 @@ Code Engine:
 
 Database:
   lh database status                            show the active storage backend
+  lh database backup [PATH]                     back up the local SQLite database
   lh database install                           enable private PostgreSQL on Windows
   lh database install --existing                enable the saved connection on Windows
   lh database install --external                enable an existing PostgreSQL server on Windows

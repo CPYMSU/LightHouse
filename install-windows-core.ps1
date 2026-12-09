@@ -246,8 +246,8 @@ $Config['platform'] = 'windows'
 $Config['instance_id'] = 'default'
 $Config['instance_name'] = 'default'
 $Config['instance_kind'] = 'system'
-# Every install starts basic. Keep a previously configured connection available for opt-in.
-$Config['database_enabled'] = $false
+# New installs use local SQLite. Do not disable a previously enabled PostgreSQL.
+if (-not $Config.ContainsKey('database_enabled')) { $Config['database_enabled'] = $false }
 Save-Config $ConfigFile $Config
 
 $previousConfig = $env:LIGHTHOUSE_CONFIG
