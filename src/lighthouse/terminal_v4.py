@@ -402,14 +402,8 @@ def _show_cognition(client, config: dict[str, Any], ui: ObservatoryTerminal) -> 
 
 
 def interactive() -> int:
-    _path, config = base._config()
-    if AUTO_MODE_KEY not in config:
-        config[AUTO_MODE_KEY] = True
-    if OBSERVE_MODE_KEY not in config:
-        config[OBSERVE_MODE_KEY] = "balanced"
-    if WORK_INTENSITY_KEY not in config:
-        config[WORK_INTENSITY_KEY] = "balanced"
-    base._save(config)
+    _path, settings = base._config()
+    config = base.TerminalWindow(settings)
     ui = _terminal_for_config(config)
     client = base._client(config)
     current_project = Path.cwd().resolve()
@@ -460,7 +454,6 @@ def interactive() -> int:
         elif line == "/new":
             config.pop("conversation_id", None)
             config.pop("last_run_id", None)
-            base._save(config)
             ui.notice(
                 "NEW CONVERSATION",
                 "The next task starts a new conversation while retaining indexed long-term memory.",
@@ -474,7 +467,7 @@ def interactive() -> int:
                 _auto_command("status", config=config, ui=ui)
                 _observe_command("status", config=config, ui=ui)
                 _intensity_command("status", config=config, ui=ui)
-            base.doctor(ui=ui)
+            base.doctor(ui=ui, config=config)
         elif line.split(maxsplit=1)[0] in {"/resume", "/interrupt"}:
             command, _, requested = line.partition(" ")
             run_id = requested.strip() or str(config.get("last_run_id") or "")
@@ -488,7 +481,21 @@ def interactive() -> int:
                     ui.final(snapshot)
                 else:
                     snapshot = client.request("GET", f"/v1/agent/runs/{run_id}")
-                    durable._drive_run(client, snapshot, actor=actor, ui=ui, auto_mode_available=auto_mode_enabled(config))
+                    snapshot = durable._drive_run(
+                        client, snapshot, actor=actor, ui=ui, auto_mode_available=auto_mode_enabled(config),
+                    )
+                    run = snapshot.get("run") or {}
+                    if (
+                        run.get("id") == run_id
+                        and run.get("actor") == actor
+                        and run.get("workspace_id") == config.get("workspace")
+                    ):
+                        config["last_run_id"] = run_id
+                        conversation_id = (snapshot.get("conversation") or {}).get("id")
+                        if conversation_id:
+                            config["conversation_id"] = conversation_id
+                        else:
+                            config.pop("conversation_id", None)
             except legacy.CLIError as exc:
                 ui.error(str(exc))
         elif line == "/agents":
@@ -544,16 +551,13 @@ def interactive() -> int:
                 ui.notice("KERNEL PROFILE", f"Active mode changed to {requested.upper()}.", tone="cyan")
         elif line.startswith("/init"):
             try:
-                base.init_project(line[len("/init"):].strip() or os.getcwd(), ui=ui)
+                base.init_project(line[len("/init"):].strip() or os.getcwd(), ui=ui, config=config, client=client)
             except (legacy.CLIError, OSError, ValueError) as exc:
                 ui.error(str(exc))
                 continue
-            _path, config = base._config()
-            client = base._client(config)
-            ui.set_observe_mode(observe_mode(config), announce=False)
             base._redraw(ui, config)
         elif line == "/doctor":
-            base.doctor(ui=ui)
+            base.doctor(ui=ui, config=config)
         elif line == "/database":
             try:
                 database = client.request("GET", "/v1/admin/database")
@@ -565,9 +569,11 @@ def interactive() -> int:
                 base.login(ui=ui)
                 _path, updated = base._config()
                 client = base._client(updated)
-                if "active_database_mode" in config:
-                    updated["active_database_mode"] = config["active_database_mode"]
-                config = updated
+                for key in ("url", *base._MODEL_PROFILE_KEYS):
+                    if key in updated:
+                        config[key] = updated[key]
+                    else:
+                        config.pop(key, None)
             except (legacy.CLIError, OSError, ValueError) as exc:
                 ui.error(str(exc))
         elif line.startswith("/receipt "):
@@ -588,10 +594,13 @@ def interactive() -> int:
             ui.section("EXACT COMMAND", command)
             legacy.main(argv)
         else:
-            run_task(
-                line, client=client, config=config, ui=ui,
-                project_path=Path(config.get("project_path") or current_project),
-            )
+            try:
+                run_task(
+                    line, client=client, config=config, ui=ui,
+                    project_path=Path(config.get("project_path") or current_project),
+                )
+            except legacy.CLIError as exc:
+                ui.error(str(exc))
 
 
 def main(argv: list[str] | None = None) -> int:

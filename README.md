@@ -337,6 +337,11 @@ changing how LightHouse plans, grants access and executes tools.
 
 ## Use
 
+Open `lh` in multiple terminals to work on separate projects in parallel. Each
+window starts its own conversation and tracks its own approvals. OpenCode runs
+one task at a time in the same working folder. Other windows can stay open while
+that task runs.
+
 Ask for current public information or today's headlines directly in the terminal.
 LightHouse can search for public sources and return links with publication times
 for news. Search works in Basic mode without a separate search API key.

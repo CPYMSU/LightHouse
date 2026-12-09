@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from lighthouse import terminal
 
 
@@ -61,6 +63,41 @@ def test_ensure_workspace_builds_windows_powershell_targets(tmp_path, monkeypatc
     assert desktop["platform"] == "windows"
     assert "msedge.exe" in desktop["allowed_apps"]
     assert config["platform"] == "windows"
+
+
+def test_simultaneous_first_open_reuses_matching_workspace_bindings(tmp_path, monkeypatch):
+    class RacingClient(FakeClient):
+        def request(self, method, path, payload=None):
+            result = super().request(method, path, payload)
+            if method == "POST":
+                raise terminal.legacy.CLIError("The other window registered this binding first")
+            return result
+
+    client = RacingClient()
+    monkeypatch.setattr(terminal, "_save", lambda value: None)
+    monkeypatch.setattr(terminal, "_host_platform", lambda: "windows")
+    first, second = {}, {}
+
+    assert terminal.ensure_workspace(client, first, tmp_path) == "workspace-1"
+    assert terminal.ensure_workspace(client, second, tmp_path) == "workspace-1"
+    assert len(client.targets) == 2
+    assert len(client.workspaces) == 1
+    assert first["system_target"] == second["system_target"]
+
+
+def test_simultaneous_first_open_does_not_adopt_a_conflicting_binding(tmp_path, monkeypatch):
+    class RacingClient(FakeClient):
+        def request(self, method, path, payload=None):
+            result = super().request(method, path, payload)
+            if method == "POST":
+                result["config"] = {**result["config"], "allowed_roots": [str(tmp_path.parent)]}
+                raise terminal.legacy.CLIError("Workspace target name conflicts")
+            return result
+
+    monkeypatch.setattr(terminal, "_save", lambda value: None)
+    monkeypatch.setattr(terminal, "_host_platform", lambda: "windows")
+    with pytest.raises(terminal.legacy.CLIError, match="Workspace target name conflicts"):
+        terminal.ensure_workspace(RacingClient(), {}, tmp_path)
 
 
 def test_project_test_command_detects_python(tmp_path):
