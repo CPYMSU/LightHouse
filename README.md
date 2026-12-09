@@ -323,9 +323,9 @@ in LightHouse. The prompt shows asterisks as you type or paste the key. Press
 Enter to save or Ctrl+C to cancel. Use `lh login` to change the model API URL
 or model name.
 
-The terminal opens in a simple view with a prompt, replies, and action or
-approval requests. Use `/view detailed` to show the run panels, and
-`/view simple` to return. The choice is saved for the next session.
+The terminal opens in a simple view with the LightHouse mark, a prompt,
+replies, and action or approval requests. Use `/view detailed` to show the run
+panels and `/view simple` to return. The choice is saved for the next session.
 
 The filesystem and PostgreSQL remain sources of truth. Memory, indexes, Agent results,
 neuron state and project knowledge improve relevance and speed but cannot expand
