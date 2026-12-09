@@ -39,7 +39,7 @@ CYAN = "cyan3"
 _LOCAL_COMMANDS = (
     "/help", "/status", "/capabilities", "/mode auto", "/mode system",
     "/mode data", "/mode desktop", "/new", "/reindex", "/init", "/doctor",
-    "/login", "/clear", "/exit",
+    "/login", "/model-key", "/clear", "/exit",
 )
 
 _STAGE = {

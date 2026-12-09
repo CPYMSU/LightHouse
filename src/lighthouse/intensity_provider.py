@@ -107,11 +107,7 @@ class IntensityAwareAgentBusProvider(AgentBusStructuredProvider):
                 if response.status_code >= 500 and attempt < self.transport_retries:
                     time.sleep(0.25 * (attempt + 1))
                     continue
-                if response.is_error:
-                    raise RuntimeError(
-                        f"model request failed with HTTP {response.status_code}: "
-                        f"{response.text[:4000]}"
-                    )
+                self._raise_for_model_error(response)
                 break
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_error = exc

@@ -12,13 +12,21 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
+from prompt_toolkit import prompt
+from prompt_toolkit.clipboard import DummyClipboard
+from prompt_toolkit.history import DummyHistory
+from prompt_toolkit.utils import is_dumb_terminal
+
 from . import cli as legacy
+from .local_service import _matching_default_instance, _wait_until_healthy
 from .secrets import (
     CONTROL_KEY_SERVICE,
     MODEL_KEY_SERVICE,
+    SecretStoreError,
     control_api_key,
     keychain_available,
     keychain_delete,
+    keychain_get,
     keychain_set,
     secret_store_name,
 )
@@ -76,7 +84,16 @@ def _host_platform() -> str:
 
 def _restart_background_service() -> None:
     if sys.platform == "darwin":
-        subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.cpym.su.lighthouse"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(
+                ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.cpym.su.lighthouse"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise legacy.CLIError("macOS could not restart the LightHouse service. Run `lh doctor` for its status.") from None
+        _path, config = _config()
+        if not _wait_until_healthy(_base_url(config)):
+            raise legacy.CLIError("LightHouse did not become healthy after its macOS service restarted.")
     elif sys.platform == "win32":
         from .database_setup import DatabaseSetupError, restart_windows_service
 
@@ -87,25 +104,113 @@ def _restart_background_service() -> None:
             raise legacy.CLIError(str(exc)) from exc
 
 
+def _masked_key(label: str) -> str:
+    error = "Use an interactive terminal that can mask the key as you enter it."
+    try:
+        if is_dumb_terminal() or not all(
+            stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout)
+        ):
+            raise legacy.CLIError(error)
+        return prompt(
+            label, is_password=True, history=DummyHistory(), clipboard=DummyClipboard(),
+            enable_open_in_editor=False, set_exception_handler=False,
+        ).strip()
+    except (OSError, ValueError):
+        raise legacy.CLIError(error) from None
+
+
 def login(*, ui: SwissTerminal | None = None) -> int:
     if not keychain_available():
         raise legacy.CLIError("`lh login` requires macOS Keychain or Windows DPAPI. Use LIGHTHOUSE_MODEL_API_KEY on other systems.")
+    ui = ui or SwissTerminal()
     path, config = _config()
-    if len(control_api_key()) < 16:
-        keychain_set(CONTROL_KEY_SERVICE, getpass.getpass("LightHouse control key (leave blank to generate): ").strip() or os.urandom(32).hex())
+    control_key = None
     base_default = str(config.get("model_base_url") or "")
     model_default = str(config.get("model") or "")
-    base = input(f"Model API base URL{f' [{base_default}]' if base_default else ''}: ").strip() or base_default
-    model = input(f"Model name{f' [{model_default}]' if model_default else ''}: ").strip() or model_default
-    model_key = getpass.getpass("Model API key: ").strip()
-    if not base or not model or not model_key:
-        raise legacy.CLIError("model base URL, model name and API key are required")
-    keychain_set(MODEL_KEY_SERVICE, model_key)
+    try:
+        if len(control_api_key()) < 16:
+            control_key = _masked_key("LightHouse control key (shown as *, leave blank to generate): ") or os.urandom(32).hex()
+        base = input(f"Model API base URL{f' [{base_default}]' if base_default else ''}: ").strip() or base_default
+        model = input(f"Model name{f' [{model_default}]' if model_default else ''}: ").strip() or model_default
+        new_model_key = _masked_key("Model API key (shown as *, Enter cancels): ")
+    except (EOFError, KeyboardInterrupt):
+        new_model_key = ""
+    if not new_model_key:
+        ui.notice("CREDENTIALS", "Model setup canceled.", tone="cyan")
+        return 0
+    if not base or not model:
+        raise legacy.CLIError("Model base URL and model name are required.")
+    if control_key:
+        keychain_set(CONTROL_KEY_SERVICE, control_key)
+    keychain_set(MODEL_KEY_SERVICE, new_model_key)
     config.update({"url": _base_url(config), "model_base_url": base.rstrip("/"), "model": model, "model_json_mode": True, "actor": config.get("actor") or getpass.getuser()})
     legacy.save_config(path, config)
     _restart_background_service()
-    (ui or SwissTerminal()).notice("CREDENTIALS", f"Model credentials saved in {secret_store_name()}.", tone="green")
+    ui.notice("CREDENTIALS", f"Model credentials saved in {secret_store_name()}.", tone="green")
     return 0
+
+
+def model_key(*, ui: SwissTerminal | None = None) -> int:
+    ui = ui or SwissTerminal()
+    if os.environ.get("LIGHTHOUSE_MODEL_API_KEY", "").strip():
+        raise legacy.CLIError(
+            "LIGHTHOUSE_MODEL_API_KEY takes precedence over the saved key. Update or remove that environment override before retrying."
+        )
+    if not keychain_available():
+        raise legacy.CLIError("Set LIGHTHOUSE_MODEL_API_KEY in the LightHouse service environment and restart the service.")
+    _path, config = _config()
+    if os.environ.get("LIGHTHOUSE_INSTANCE_ID", "default") != "default" or not _matching_default_instance(_base_url(config)):
+        raise legacy.CLIError("Run `lh model-key` from the default local LightHouse installation.")
+
+    try:
+        replacement = _masked_key("New model API key (shown as *, Enter cancels): ")
+    except (EOFError, KeyboardInterrupt):
+        replacement = ""
+    if not replacement:
+        ui.notice("CREDENTIALS", "Key replacement canceled.", tone="cyan")
+        return 0
+
+    try:
+        previous = keychain_get(MODEL_KEY_SERVICE)
+        keychain_set(MODEL_KEY_SERVICE, replacement)
+    except (SecretStoreError, OSError, ValueError):
+        raise legacy.CLIError("Could not update the native credential store. Check your account's access and retry.") from None
+
+    try:
+        _restart_background_service()
+    except (legacy.CLIError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+        try:
+            if keychain_get(MODEL_KEY_SERVICE) != replacement:
+                raise legacy.CLIError(
+                    "LightHouse could not reload the model key and the saved credential changed. Run `lh doctor` before retrying."
+                )
+            if previous:
+                keychain_set(MODEL_KEY_SERVICE, previous)
+            else:
+                keychain_delete(MODEL_KEY_SERVICE)
+        except (SecretStoreError, OSError, ValueError, KeyboardInterrupt):
+            raise legacy.CLIError(
+                "LightHouse could not reload the model key or restore the native credential. Check the credential store and run `lh doctor`."
+            ) from None
+        restored = "The previous key was restored." if previous else "The new key was removed."
+        try:
+            _restart_background_service()
+        except (legacy.CLIError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+            raise legacy.CLIError(f"{restored} Run `lh doctor` to check why the service could not restart.") from None
+        raise legacy.CLIError(f"{restored} LightHouse could not reload the replacement key. Run `lh doctor` before retrying.") from None
+
+    ui.notice("CREDENTIALS", f"Model key saved in {secret_store_name()} and LightHouse restarted.", tone="green")
+    return 0
+
+
+def _interactive_model_key(line: str, ui: SwissTerminal) -> None:
+    if line != "/model-key":
+        ui.error("Run /model-key and enter the replacement at the hidden prompt.")
+        return
+    try:
+        model_key(ui=ui)
+    except (legacy.CLIError, OSError, ValueError) as exc:
+        ui.error(str(exc))
 
 
 def logout(*, ui: SwissTerminal | None = None) -> int:
@@ -361,6 +466,8 @@ def interactive() -> int:
             doctor(ui=ui)
         elif line.startswith("/capabilities"):
             _capability_view(client, config, ui, line[len("/capabilities"):].strip())
+        elif line.split(maxsplit=1)[:1] == ["/model-key"]:
+            _interactive_model_key(line, ui)
         elif line.startswith("/mode"):
             requested = line[len("/mode"):].strip().lower()
             if requested not in {"auto", "system", "data", "desktop"}:
@@ -398,6 +505,7 @@ def help_text() -> None:
   lh "task"                  run one natural-language task across kernels
   lh init [PATH]             bind System + Desktop targets for a project
   lh login                   store the model key in the native secret store
+  lh model-key               replace the saved model key using a hidden prompt
   lh doctor                  verify installation, conversation and memory index
   lh capabilities            list governed capabilities
   lh mode desktop            select only the Desktop Kernel
@@ -420,6 +528,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if first == "login":
             return login(ui=ui)
+        if first == "model-key":
+            if len(argv) != 1:
+                raise legacy.CLIError("Run `lh model-key` and enter the replacement at the hidden prompt.")
+            return model_key(ui=ui)
         if first == "logout":
             return logout(ui=ui)
         if first == "init":

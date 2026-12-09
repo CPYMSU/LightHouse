@@ -382,6 +382,7 @@ def interactive() -> int:
                 "/auto on|off — offer or hide Run-wide Auto at action time\n"
                 "/agents — show Agent count, roles, progress and Bus advice\n"
                 "/database — show PostgreSQL status and setup\n"
+                "/model-key — replace the saved model API key\n"
                 "/tokens — show Run and conversation Token receipts",
                 tone="cyan",
             )
@@ -429,6 +430,8 @@ def interactive() -> int:
             _auto_command(line[len("/auto"):].strip(), config=config, ui=ui)
         elif line.startswith("/capabilities"):
             base._capability_view(client, config, ui, line[len("/capabilities"):].strip())
+        elif line.split(maxsplit=1)[:1] == ["/model-key"]:
+            base._interactive_model_key(line, ui)
         elif line.startswith("/mode"):
             requested = line[len("/mode"):].strip().lower()
             if requested not in {"auto", "system", "data", "desktop"}:
@@ -512,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
         client = base._client(config)
         _steer_run(client, config, ui, run_id=argv[1], message=" ".join(argv[2:]))
         return 0
-    if "--intensity" in argv:
+    if argv[:1] != ["model-key"] and "--intensity" in argv:
         index = argv.index("--intensity")
         if index + 1 >= len(argv):
             raise legacy.CLIError("--intensity requires quick, balanced, advanced or extreme")
