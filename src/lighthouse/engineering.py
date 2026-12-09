@@ -242,9 +242,10 @@ class AdaptiveEngineeringMixin:
             actor=run.actor,
             registry=registry,
             mode=run.mode,
-            # CodeFoundry owns an evidence-gated, production coding loop. The
-            # user selected autonomous production execution for this program.
-            auto_confirm=True,
+            run_id=run.id,
+            approval_check=lambda snapshot: self._auto_scope_for_operation(
+                self.repository.get_agent_run(run.id), snapshot
+            ) is not None,
         )
         if route == "shadow":
             executor = _ReadOnlyShadowExecutor(executor)
@@ -260,6 +261,13 @@ class AdaptiveEngineeringMixin:
             max_turns=max_turns,
             event_sink=AgentStoreCodeRunSink(self.repository, run.id),
         )
+        previous = tuple(
+            step for step in self.repository.list_agent_steps(run.id)
+            if step.get("kind") in {
+                "code_foundry.turn_started", "code_foundry.action_requested",
+                "code_foundry.observation_recorded", "code_foundry.verification_blocked",
+            }
+        )
         self.repository.append_agent_step(
             run.id,
             "code_foundry.route_started",
@@ -270,10 +278,20 @@ class AdaptiveEngineeringMixin:
                 "brief": brief.public_dict(),
             },
         )
-        return _run_async_safely(loop.run(brief))
+        return _run_async_safely(loop.run(brief, prior_events=previous))
 
     def _project_code_foundry_result(self, run, outcome: CodeRunOutcome) -> dict[str, Any]:
         result = outcome.result
+        if result.status is CodeResultStatus.AWAITING_CONFIRMATION:
+            pending = self.kernel.snapshot(result.pending_operation_id)
+            status = (AgentRunStatus.RUNNING if pending["operation"]["status"] == "running"
+                      else AgentRunStatus.AWAITING_CONFIRMATION)
+            self.repository.update_agent_run(
+                run.id, status=status, current_step=outcome.turns,
+                pending_operation_id=result.pending_operation_id,
+                response_status="pending", goal_status="in_progress",
+            )
+            return self._engineering_sync(run.id, self.snapshot(run.id))
         statuses = {
             CodeResultStatus.VERIFIED: (AgentRunStatus.SUCCEEDED, "code_foundry_verified", "completed", None),
             CodeResultStatus.NEEDS_INPUT: (AgentRunStatus.WAITING_INPUT, "code_foundry_needs_input", "waiting_input", None),
@@ -303,7 +321,7 @@ class AdaptiveEngineeringMixin:
         self.repository.update_agent_run(
             run.id,
             status=status,
-            current_step=min(self.hard_step_limit, int(run.current_step) + outcome.turns),
+            current_step=min(self.hard_step_limit, outcome.turns),
             final_message=result.summary,
             pending_operation_id=None,
             execution_status="succeeded" if result.status is CodeResultStatus.VERIFIED else "not_verified",
@@ -457,8 +475,11 @@ class AdaptiveEngineeringMixin:
 
         route = self._code_foundry_route(run)
         if route == "on":
-            outcome = self._execute_code_foundry(run, route=route)
-            return self._project_code_foundry_result(run, outcome)
+            if run.pending_operation_id:
+                pending = self.kernel.snapshot(run.pending_operation_id)
+                if pending["operation"]["status"] in {"awaiting_confirmation", "running"}:
+                    return self._engineering_sync(run_id, self.snapshot(run_id))
+            return self._project_code_foundry_result(run, self._execute_code_foundry(run, route=route))
         if route == "shadow" and not any(
             step.get("kind") == "code_foundry.shadow_completed"
             for step in self.repository.list_agent_steps(run_id)

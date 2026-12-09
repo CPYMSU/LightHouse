@@ -86,6 +86,7 @@ class CodeFoundryRunService:
             status=status,
             current_step=outcome.turns,
             final_message=outcome.result.summary,
+            pending_operation_id=outcome.result.pending_operation_id,
             execution_status="succeeded" if outcome.result.status is CodeResultStatus.VERIFIED else "not_verified",
             response_status=response_status,
             goal_status=goal_status,
@@ -96,6 +97,8 @@ class CodeFoundryRunService:
 
 def _terminal_projection(outcome: CodeRunOutcome) -> tuple[AgentRunStatus, str, str, str | None]:
     status = outcome.result.status
+    if status is CodeResultStatus.AWAITING_CONFIRMATION:
+        return AgentRunStatus.AWAITING_CONFIRMATION, "awaiting_confirmation", "in_progress", None
     if status is CodeResultStatus.VERIFIED:
         return AgentRunStatus.SUCCEEDED, "verified", "completed", None
     if status is CodeResultStatus.NEEDS_INPUT:

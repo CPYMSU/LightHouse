@@ -110,3 +110,13 @@ def test_read_only_work_does_not_require_patch_evidence():
 
     assert decision.result.status is CodeResultStatus.VERIFIED
     assert decision.required_evidence == ()
+
+def test_failed_patch_is_not_a_verified_read_only_task():
+    ledger = EvidenceLedger()
+    record(ledger, "read", CodeActionKind.READ)
+    record(ledger, "failed-patch", CodeActionKind.PATCH, ok=False)
+    assert VerificationGate().evaluate(ledger).result.status is CodeResultStatus.FAILED
+
+
+def test_empty_model_claim_is_not_evidence():
+    assert VerificationGate().evaluate(EvidenceLedger()).result.status is CodeResultStatus.UNVERIFIED

@@ -114,12 +114,15 @@ def test_on_routes_a_coding_run_through_code_foundry_as_the_authoritative_loop()
         mode="on",
     )
 
-    completed = runtime.start(
+    pending = runtime.start(
         task="Implement the parser fix and tests.",
         workspace_id=workspace.id,
         actor="operator",
     )
 
+    assert pending["run"]["status"] == AgentRunStatus.AWAITING_CONFIRMATION.value
+    assert "system.file.patch.v1" not in executor.calls
+    completed = runtime.authorize_auto(pending["run"]["id"], actor="operator")
     assert completed["run"]["status"] == AgentRunStatus.SUCCEEDED.value
     assert completed["run"]["response_status"] == "code_foundry_verified"
     assert not [step for step in completed["steps"] if step["kind"] == "decision"]
