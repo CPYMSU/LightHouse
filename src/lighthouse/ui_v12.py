@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from rich import box
@@ -44,14 +45,63 @@ _PHASE_STYLE = {
 class ObservatoryTerminal(SwissTerminal):
     """Swiss terminal with cognitive continuity, Agents and Token receipts."""
 
-    def __init__(self, console=None, *, observe_mode: str = "balanced"):
+    def __init__(self, console=None, *, observe_mode: str = "balanced", compact: bool = False):
         super().__init__(console=console)
+        self.compact = compact
+        self._working_run: str | None = None
         self._agent_fingerprints: set[tuple[Any, ...]] = set()
         self._usage_fingerprint: tuple[Any, ...] | None = None
         self._work_fingerprint: str | None = None
         self._status_fingerprint: tuple[Any, ...] | None = None
         self.observe_mode = "balanced"
         self.set_observe_mode(observe_mode, announce=False)
+
+    def compact_header(self, project: str, version: str, *, basic: bool = False) -> None:
+        title = f"LightHouse {version}"
+        if basic:
+            title += " · Basic mode"
+        self.console.print(_message_text(title, f"bold {PAPER}"))
+        hint = "  ·  /help"
+        project_line = Text(project, style=INK_3)
+        available = max(1, self.console.width - len(hint))
+        if project_line.cell_len > available:
+            project_line = Text(Path(project).name or project, style=INK_3)
+            project_line.truncate(available, overflow="ellipsis")
+        project_line.append(hint)
+        self.console.print(project_line)
+        self.console.print()
+
+    def prompt(self, *, mode: str, project: str, session=None) -> str:
+        if not self.compact:
+            return super().prompt(mode=mode, project=project, session=session)
+        if session is not None:
+            return session.prompt("› ", bottom_toolbar=None).strip()
+        return self.console.input(Text("› ", style=f"bold {PAPER}")).strip()
+
+    def notice(self, label: str, message: str, *, tone: str = "neutral") -> None:
+        if not self.compact:
+            super().notice(label, message, tone=tone)
+            return
+        color = {"red": RED, "green": GREEN, "amber": AMBER, "cyan": CYAN}.get(tone, PAPER)
+        self.console.print(_message_text(message or label, color))
+
+    def task_banner(self, task: str) -> None:
+        if self.compact:
+            self._working_run = None
+        else:
+            super().task_banner(task)
+
+    def busy(self, label: str):
+        if self.compact and self.console.is_terminal:
+            return self.console.status(Text("Working…", style=INK_3), spinner="dots")
+        return super().busy(label)
+
+    def input_required(self, message: str | None = None) -> str:
+        if not self.compact:
+            return super().input_required(message)
+        if message:
+            self.notice("Input required", message, tone="amber")
+        return self.console.input(Text("› ", style=f"bold {AMBER}")).strip()
 
     def set_observe_mode(self, mode: str, *, announce: bool = True) -> str:
         requested = str(mode or "balanced").strip().lower()
@@ -91,6 +141,14 @@ class ObservatoryTerminal(SwissTerminal):
         seen: set[tuple[Any, ...]] | None = None,
     ) -> set[tuple[Any, ...]]:
         seen = set() if seen is None else set(seen)
+        if self.compact:
+            run = snapshot.get("run") or {}
+            working_run = str(run.get("id") or "") if run.get("status") in {"created", "running"} else None
+            if working_run is not None and working_run != self._working_run:
+                self.console.print(Text("Working…", style=INK_3))
+            self._working_run = working_run
+            return seen
+
         new_steps: list[tuple[dict[str, Any], tuple[Any, ...]]] = []
         for index, step in enumerate(snapshot.get("steps") or []):
             if not isinstance(step, dict):
@@ -435,6 +493,17 @@ class ObservatoryTerminal(SwissTerminal):
         status = str(run.get("status") or "unknown").upper()
         message = str(run.get("final_message") or "Run state persisted.")
         warning = str(run.get("warning") or "").strip()
+        if self.compact:
+            compact_message = str(run.get("final_message") or warning)
+            if not compact_message:
+                compact_message = {"FAILED": "The run failed.", "CANCELLED": "The run was cancelled."}.get(status, message)
+            self.console.print(_message_text(compact_message, RED if status == "FAILED" else PAPER))
+            if warning and warning not in compact_message:
+                self.console.print(Text.assemble(("Warning  ", f"bold {AMBER}"), (warning, AMBER), overflow="fold"))
+            self.console.print()
+            self._working_run = None
+            return
+
         tone = GREEN if status == "SUCCEEDED" else AMBER if status in {"COMPLETED_WITH_WARNING", "PARTIALLY_COMPLETED"} else RED if status == "FAILED" else AMBER
         body: list[Any] = [
             _message_text(message),

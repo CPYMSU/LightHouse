@@ -93,6 +93,7 @@ def _drive_run(
     ui: SwissTerminal,
     auto_mode_available: bool = False,
 ) -> dict[str, Any]:
+    compact = getattr(ui, "compact", False)
     seen: set[tuple[Any, ...]] = set()
     run_deadline = time.monotonic() + 660.0
     poll_interval = 0.35
@@ -137,7 +138,7 @@ def _drive_run(
             if choice == "deny":
                 ui.notice(
                     "PAUSED",
-                    "The frozen operation remains pending. Resume it later with its Run ID.",
+                    f"Run {run_id} is waiting for approval.",
                     tone="amber",
                 )
                 return snapshot
@@ -151,7 +152,10 @@ def _drive_run(
                     )
                     ui.notice(
                         "AUTO MODE / RUN WIDE",
-                        "Confirmed once. Later governed operations continue automatically, while every tool start, result and Receipt remains visible.",
+                        "Run-wide approval is active." if compact else (
+                            "Confirmed once. Later governed operations continue automatically, "
+                            "while every tool start, result and Receipt remains visible."
+                        ),
                         tone="green",
                     )
                     transition_deadline = time.monotonic() + 5.0
@@ -196,8 +200,12 @@ def _drive_run(
                     tone="amber",
                 )
                 return snapshot
-            if operation_snapshot.get("receipt"):
-                ui.receipt(operation_snapshot["receipt"])
+            receipt = operation_snapshot.get("receipt")
+            if receipt:
+                if compact and receipt.get("ok"):
+                    ui.notice("Operation completed", f"Operation completed · /receipt {operation_id}", tone="green")
+                else:
+                    ui.receipt(receipt)
             snapshot = client.request(
                 "POST",
                 f"/v1/agent/runs/{run_id}/advance",
