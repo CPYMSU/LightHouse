@@ -449,19 +449,20 @@ class AgentRuntime:
             if (
                 operation["operation"]["status"] == OperationStatus.AWAITING_CONFIRMATION.value
                 and capability.confirmation == ConfirmationMode.EXPLICIT
-                and self._auto_scope_allows(run, operation)
             ):
-                self.repository.append_agent_step(
-                    run.id,
-                    "auto_confirmation",
-                    {
-                        "step": step_number,
-                        "operation_id": operation["operation"]["id"],
-                        "actor": run.actor,
-                        "scope": run.auto_scope,
-                    },
-                )
-                operation = self.kernel.confirm(operation["operation"]["id"], actor=run.actor)
+                scope = self._auto_scope_for_operation(run, operation)
+                if scope is not None:
+                    self.repository.append_agent_step(
+                        run.id,
+                        "auto_confirmation",
+                        {
+                            "step": step_number,
+                            "operation_id": operation["operation"]["id"],
+                            "actor": run.actor,
+                            "scope": scope,
+                        },
+                    )
+                    operation = self.kernel.confirm(operation["operation"]["id"], actor=run.actor)
             return operation
         except Exception as exc:
             self.repository.append_agent_step(
@@ -475,6 +476,9 @@ class AgentRuntime:
                 },
             )
             return None
+
+    def _auto_scope_for_operation(self, run, operation: dict[str, Any]) -> dict[str, Any] | None:
+        return run.auto_scope if self._auto_scope_allows(run, operation) else None
 
     @staticmethod
     def _auto_scope_allows(run, operation: dict[str, Any]) -> bool:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import os
 import sqlite3
+import subprocess
 from threading import Event, RLock
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -12,6 +15,7 @@ from lighthouse.agent_adapter import AgentRepositoryAdapter
 from lighthouse.agent_store import InMemoryAgentStore
 from lighthouse.models import Target, TargetKind, Workspace
 from lighthouse.opencode_runtime import OpenCodeAgentRuntime
+from lighthouse.opencode_service import OpenCodeServiceError
 
 
 class Engine:
@@ -30,11 +34,14 @@ class Engine:
         self.state = RLock()
         self.launch = Event()
         self.launch.set()
+        self.launch_error = None
         self.prompt_error = False
         self.inbox = {}
 
     def client(self):
         assert self.launch.wait(3)
+        if self.launch_error:
+            raise self.launch_error
         return self
 
     def shutdown(self):
@@ -194,7 +201,7 @@ def test_start_is_async_and_retains_session_until_new_conversation(tmp_path):
         runtime.shutdown()
 
 
-def test_actor_file_auto_and_shell_once_are_exact(tmp_path):
+def test_full_access_stays_with_actor_and_revalidates_each_file_and_shell(tmp_path):
     engine = Engine(tmp_path / "state")
     runtime = runtime_for(engine, tmp_path)
     run_id = start(runtime)["run"]["id"]
@@ -202,33 +209,116 @@ def test_actor_file_auto_and_shell_once_are_exact(tmp_path):
         wait_status(runtime, run_id, "running")
         session_id = engine.submitted[0][0]
         engine.request(session_id, "per_first", "edit", ["sample.txt"])
-        wait_status(runtime, run_id, "awaiting_confirmation")
+        pending = wait_status(runtime, run_id, "awaiting_confirmation")["pending_operation"]
+        assert pending["auto_scope_kind"] == "conversation"
+        assert str(tmp_path) in pending["auto_summary"]
         with pytest.raises(PermissionError):
             runtime.reply_permission(run_id, actor="other", request_id="per_first", decision="once")
         runtime.reply_permission(run_id, actor="operator", request_id="per_first", decision="auto")
         assert engine.responses[-1] == (session_id, "per_first", "once")
-        engine.request(session_id, "per_same", "edit", ["sample.txt"])
+        engine.request(session_id, "per_second", "edit", ["docs/other.txt", "third.txt"])
         eventually(lambda: len(engine.responses) == 2)
-        assert engine.responses[-1] == (session_id, "per_same", "once")
+        assert engine.responses[-1] == (session_id, "per_second", "once")
 
         engine.record(session_id, shell("msg_shell", "tool_shell", "running"))
         engine.request(
             session_id, "per_shell", "shell", ["python -m unittest -q"],
             source={"type": "tool", "messageID": "msg_shell", "id": "tool_shell"},
         )
-        pending = wait_status(runtime, run_id, "awaiting_confirmation")["pending_operation"]
-        assert pending["auto_available"] is False
-        assert pending["operation"]["envelope"]["arguments"]["command"] == "python -m unittest -q"
-        with pytest.raises(ValueError, match="exact file"):
-            runtime.reply_permission(run_id, actor="operator", request_id="per_shell", decision="auto")
-        runtime.reply_permission(run_id, actor="operator", request_id="per_shell", decision="once")
+        eventually(lambda: len(engine.responses) == 3)
         assert engine.responses[-1] == (session_id, "per_shell", "once")
         with pytest.raises(ValueError, match="no longer pending"):
             runtime.reply_permission(run_id, actor="operator", request_id="per_shell", decision="once")
 
-        engine.request(session_id, "per_escape", "edit", ["../elsewhere.txt"])
-        eventually(lambda: len(engine.responses) == 4)
-        assert engine.responses[-1] == (session_id, "per_escape", "reject")
+        for count, resources in enumerate([["../elsewhere.txt"], ["notes/*.txt"], ["valid.txt", "../escape.txt"]], 4):
+            request_id = f"per_escape_{count}"
+            engine.request(session_id, request_id, "edit", resources)
+            eventually(lambda: len(engine.responses) == count)
+            assert engine.responses[-1] == (session_id, request_id, "reject")
+        engine.request(session_id, "per_safe_again", "edit", ["safe.txt"])
+        eventually(lambda: len(engine.responses) == 7)
+        assert engine.responses[-1] == (session_id, "per_safe_again", "once")
+    finally:
+        runtime.shutdown()
+
+
+def test_shell_can_grant_conversation_access_and_owner_can_revoke_it(tmp_path):
+    engine = Engine(tmp_path / "state")
+    runtime = runtime_for(engine, tmp_path)
+    first = start(runtime)
+    run_id = first["run"]["id"]
+    conversation_id = first["conversation"]["id"]
+    try:
+        wait_status(runtime, run_id, "running")
+        session_id = engine.submitted[0][0]
+        engine.record(session_id, shell("msg_shell", "tool_shell", "running"))
+        engine.request(
+            session_id, "per_shell", "shell", ["python -m unittest -q"],
+            source={"type": "tool", "messageID": "msg_shell", "id": "tool_shell"},
+        )
+        pending = wait_status(runtime, run_id, "awaiting_confirmation")["pending_operation"]
+        assert pending["auto_available"] is True
+        assert pending["auto_scope_kind"] == "conversation"
+        assert "operating-system account" in pending["auto_summary"]
+        assert pending["operation"]["envelope"]["arguments"]["command"] == "python -m unittest -q"
+        approved = runtime.reply_permission(run_id, actor="operator", request_id="per_shell", decision="auto")
+        assert approved["run"]["auto_scope"]["kind"] == "conversation"
+        assert engine.responses == [(session_id, "per_shell", "once")]
+
+        with pytest.raises(PermissionError):
+            runtime.revoke_conversation_approval(conversation_id, actor="other")
+        assert runtime.revoke_conversation_approval(conversation_id, actor="operator")["revoked"] is True
+        assert runtime.snapshot(run_id)["run"]["auto_scope"] == {}
+        engine.request(session_id, "per_edit", "edit", ["one.txt"])
+        pending = wait_status(runtime, run_id, "awaiting_confirmation")["pending_operation"]
+        assert pending["operation"]["id"] == "per_edit"
+        assert engine.responses == [(session_id, "per_shell", "once")]
+    finally:
+        runtime.shutdown()
+
+
+def test_revoke_delegates_a_native_conversation_and_allows_absent_grants(tmp_path):
+    engine = Engine(tmp_path / "state")
+    runtime = runtime_for(engine, tmp_path)
+    delegated = []
+
+    def revoke(conversation_id, *, actor):
+        if conversation_id == "missing":
+            raise KeyError(conversation_id)
+        delegated.append((conversation_id, actor))
+
+    runtime.native.revoke_conversation_approval = revoke
+    try:
+        runtime.revoke_conversation_approval("native", actor="operator")
+        assert delegated == [("native", "operator")]
+        assert runtime.revoke_conversation_approval("missing", actor="operator")["revoked"] is False
+    finally:
+        runtime.shutdown()
+
+
+def test_full_access_rejects_a_redirect_even_when_its_target_is_in_the_workspace(tmp_path):
+    workspace = tmp_path.resolve() / "project"
+    real = workspace / "real"
+    real.mkdir(parents=True)
+    alias = workspace / "alias"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(real)], check=True, capture_output=True,
+        )
+    else:
+        alias.symlink_to(real, target_is_directory=True)
+    engine = Engine(tmp_path / "state")
+    runtime = runtime_for(engine, workspace)
+    run_id = start(runtime)["run"]["id"]
+    try:
+        wait_status(runtime, run_id, "running")
+        session_id = engine.submitted[0][0]
+        engine.request(session_id, "per_real", "edit", ["real/first.txt"])
+        wait_status(runtime, run_id, "awaiting_confirmation")
+        runtime.reply_permission(run_id, actor="operator", request_id="per_real", decision="auto")
+        engine.request(session_id, "per_redirect", "edit", ["alias/redirected.txt"])
+        eventually(lambda: len(engine.responses) == 2)
+        assert engine.responses[-1] == (session_id, "per_redirect", "reject")
     finally:
         runtime.shutdown()
 
@@ -281,6 +371,73 @@ def test_interrupt_during_engine_startup_prevents_submission(tmp_path):
         runtime.shutdown()
 
 
+@pytest.mark.parametrize(("error_text", "code", "stage", "reason", "message"), [
+    (
+        "The private OpenCode API or its configured model did not become ready.",
+        "startup_timeout", "readiness", "startup_timeout", "did not become ready in time",
+    ),
+    (
+        "The model service returned credential: fixture-secret",
+        "startup_os_error", "process", "startup_os_error", "could not launch",
+    ),
+    (
+        "local engine error at a private path: fixture-secret",
+        "unknown-private-code", "service", "service_unavailable", "could not start",
+    ),
+])
+def test_startup_failure_has_safe_persisted_stage(tmp_path, error_text, code, stage, reason, message):
+    engine = Engine(tmp_path / "state")
+    engine.launch_error = OpenCodeServiceError(error_text, code=code, stage="fixture-secret-stage")
+    runtime = runtime_for(engine, tmp_path)
+    run_id = start(runtime)["run"]["id"]
+    try:
+        snapshot = wait_status(runtime, run_id, "failed")
+        assert message in snapshot["run"]["final_message"]
+        assert "lh engine probe" in snapshot["run"]["final_message"]
+        events = [item["payload"] for item in snapshot["steps"] if item["kind"] == "engine_startup"]
+        assert events == [
+            {"stage": "service", "status": "starting"},
+            {"stage": stage, "status": "failed", "reason": reason, "message": snapshot["run"]["final_message"]},
+        ]
+        assert not engine.sessions
+        assert not engine.submitted
+        assert "fixture-secret" not in json.dumps(snapshot)
+        assert "unknown-private-code" not in json.dumps(snapshot)
+    finally:
+        runtime.shutdown()
+
+    restarted = runtime_for(engine, tmp_path)
+    try:
+        restored = restarted.snapshot(run_id)
+        assert restored["run"]["final_message"] == snapshot["run"]["final_message"]
+        assert [item["payload"] for item in restored["steps"] if item["kind"] == "engine_startup"] == events
+    finally:
+        restarted.shutdown()
+
+
+@pytest.mark.parametrize(("code", "stage", "diagnostic"), [
+    ("startup_os_error", "create_process", "Windows denied permission to start the OpenCode executable"),
+    ("job_assignment_failed", "job_assign", "assigning Windows process supervision"),
+])
+def test_windows_startup_failure_identifies_step_and_safe_error_number(tmp_path, code, stage, diagnostic):
+    engine = Engine(tmp_path / "state")
+    engine.launch_error = OpenCodeServiceError(
+        "private process path and token: fixture-secret",
+        code=code, stage=stage, os_error=5, os_error_kind="WinError",
+    )
+    runtime = runtime_for(engine, tmp_path)
+    try:
+        snapshot = wait_status(runtime, start(runtime)["run"]["id"], "failed")
+        failure = snapshot["steps"][-1]["payload"]
+        assert failure["stage"] == stage
+        assert failure["os_error"] == 5
+        assert failure["os_error_kind"] == "WinError"
+        assert f"{diagnostic} (WinError 5)" in snapshot["run"]["final_message"]
+        assert "fixture-secret" not in json.dumps(snapshot)
+    finally:
+        runtime.shutdown()
+
+
 def test_completed_snapshots_and_conversation_survive_runtime_replacement(tmp_path):
     engine = Engine(tmp_path / "state")
     original = runtime_for(engine, tmp_path)
@@ -288,6 +445,9 @@ def test_completed_snapshots_and_conversation_survive_runtime_replacement(tmp_pa
     run_id = first["run"]["id"]
     wait_status(original, run_id, "running")
     session_id = engine.submitted[0][0]
+    engine.request(session_id, "per_before_restart", "edit", ["before.txt"])
+    wait_status(original, run_id, "awaiting_confirmation")
+    original.reply_permission(run_id, actor="operator", request_id="per_before_restart", decision="auto")
     engine.record(session_id, *final("Durable answer"))
     wait_status(original, run_id, "succeeded")
     original.shutdown()
@@ -303,6 +463,22 @@ def test_completed_snapshots_and_conversation_survive_runtime_replacement(tmp_pa
         )
         wait_status(new, second["run"]["id"], "running")
         assert engine.submitted[-1][0] == session_id
+        engine.request(session_id, "per_after_restart", "edit", ["after.txt"])
+        eventually(lambda: len(engine.responses) == 2)
+        assert engine.responses[-1] == (session_id, "per_after_restart", "once")
+        engine.record(session_id, *final("Continued"))
+        wait_status(new, second["run"]["id"], "succeeded")
+        third = new.start(
+            task="New", workspace_id="replacement", actor="operator", conversation_id=first["conversation"]["id"],
+            new_conversation=True,
+        )
+        third_id = third["run"]["id"]
+        wait_status(new, third_id, "running")
+        new_session = engine.submitted[-1][0]
+        assert new_session != session_id
+        engine.request(new_session, "per_new_conversation", "edit", ["before.txt"])
+        wait_status(new, third_id, "awaiting_confirmation")
+        assert len(engine.responses) == 2
     finally:
         new.shutdown()
 
@@ -329,13 +505,16 @@ def test_profile_change_starts_fresh_session_without_reusing_dialog(tmp_path):
         new.shutdown()
 
 
-def test_restart_recovers_a_journaled_turn_without_prompt_replay(tmp_path):
+def test_restart_recovers_a_journaled_turn_without_replaying_approved_requests(tmp_path):
     engine = Engine(tmp_path / "state")
     original = runtime_for(engine, tmp_path)
     first = start(original)
     run_id = first["run"]["id"]
     wait_status(original, run_id, "running")
     session_id = engine.submitted[0][0]
+    engine.request(session_id, "per_before_crash", "edit", ["before.txt"])
+    wait_status(original, run_id, "awaiting_confirmation")
+    original.reply_permission(run_id, actor="operator", request_id="per_before_crash", decision="auto")
     restored_engine = Engine(tmp_path / "new-state")
     restored_engine.state_root.mkdir()
     with sqlite3.connect(engine.state_root / "lighthouse-sessions.sqlite3") as old:
@@ -343,11 +522,17 @@ def test_restart_recovers_a_journaled_turn_without_prompt_replay(tmp_path):
             old.backup(new)
     restored_engine.sessions = deepcopy(engine.sessions)
     restored_engine.log = deepcopy(engine.log)
+    restored_engine.requests[session_id] = [
+        {"id": "per_before_crash", "sessionID": session_id, "action": "edit", "resources": ["before.txt"]},
+        {"id": "per_after_crash", "sessionID": session_id, "action": "edit", "resources": ["after.txt"]},
+    ]
     original.shutdown()
 
     restored = runtime_for(restored_engine, tmp_path)
     try:
         assert restored.snapshot(run_id)["run"]["status"] == "running"
+        eventually(lambda: len(restored_engine.responses) == 1)
+        assert restored_engine.responses == [(session_id, "per_after_crash", "once")]
         restored_engine.record(session_id, *final("Recovered"))
         snapshot = wait_status(restored, run_id, "succeeded")
         assert snapshot["run"]["final_message"] == "Recovered"

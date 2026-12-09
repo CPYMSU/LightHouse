@@ -17,6 +17,7 @@ import sys
 import tempfile
 from threading import Lock, Thread
 import time
+from typing import Literal
 
 import httpx
 
@@ -38,8 +39,53 @@ _MODEL_REQUEST_LIMIT = 32 * 1024 * 1024
 _STATE_DIRECTORY_HASH_LENGTH = 24
 
 
+OpenCodeErrorCode = Literal[
+    "unavailable", "disabled", "model_not_configured", "invalid_model_url", "binary_missing",
+    "startup_os_error", "job_assignment_failed", "version_mismatch", "process_mismatch", "process_exited",
+    "startup_timeout",
+]
+OpenCodeStartupStage = Literal[
+    "binary_lookup", "cleanup", "instance_state", "temporary_directory", "model_proxy", "write_config",
+    "child_environment", "loopback_bind", "create_process", "initialize_client", "verify_api",
+    "job_create", "job_limits", "job_assign",
+]
+_OSErrorKind = Literal["WinError", "errno"]
+
+
 class OpenCodeServiceError(RuntimeError):
-    pass
+    def __init__(
+        self, message: str, *, code: OpenCodeErrorCode = "unavailable", stage: OpenCodeStartupStage | None = None,
+        os_error: int | None = None, os_error_kind: _OSErrorKind | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.stage = stage
+        self.os_error = os_error
+        self.os_error_kind = os_error_kind
+
+
+def _startup_failure(
+    stage: OpenCodeStartupStage, os_error: int | None, kind: _OSErrorKind | None,
+) -> OpenCodeServiceError:
+    if stage == "job_assign":
+        code: OpenCodeErrorCode = "job_assignment_failed"
+        message = "Windows could not attach OpenCode to a managed process job"
+    else:
+        code = "startup_os_error"
+        message = "LightHouse could not start the private OpenCode process"
+        if stage == "create_process" and kind == "WinError" and os_error == 5:
+            message = "Windows denied permission to start the OpenCode executable"
+    detail = f"{stage}, {kind} {os_error}" if kind is not None and os_error is not None else stage
+    return OpenCodeServiceError(f"{message} ({detail}).", code=code, stage=stage, os_error=os_error, os_error_kind=kind)
+
+
+def _os_failure(stage: OpenCodeStartupStage, error: OSError) -> OpenCodeServiceError:
+    winerror = getattr(error, "winerror", None)
+    if type(winerror) is int:
+        return _startup_failure(stage, winerror, "WinError")
+    if type(error.errno) is int:
+        return _startup_failure(stage, error.errno, "errno")
+    return _startup_failure(stage, None, None)
 
 
 def _provider_endpoint(base_url: str) -> str:
@@ -58,7 +104,9 @@ def _provider_endpoint(base_url: str) -> str:
             return endpoint if endpoint.endswith(_COMPLETIONS) else endpoint + _COMPLETIONS
     except (ValueError, httpx.InvalidURL):
         pass
-    raise OpenCodeServiceError("OpenCode requires an HTTPS or local HTTP model URL. Run `lh login` to change it.")
+    raise OpenCodeServiceError(
+        "OpenCode requires an HTTPS or local HTTP model URL. Run `lh login` to change it.", code="invalid_model_url",
+    )
 
 
 class _ModelProxy(ThreadingHTTPServer):
@@ -276,14 +324,15 @@ def _windows_job(process: subprocess.Popen[bytes]) -> Callable[[], None]:
     limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     job = kernel.CreateJobObjectW(None, None)
     if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not (
-        kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
-        and kernel.AssignProcessToJobObject(job, int(process._handle))
-    ):
+        raise _startup_failure("job_create", ctypes.get_last_error(), "WinError")
+    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
         error = ctypes.get_last_error()
         kernel.CloseHandle(job)
-        raise ctypes.WinError(error)
+        raise _startup_failure("job_limits", error, "WinError")
+    if not kernel.AssignProcessToJobObject(job, int(process._handle)):
+        error = ctypes.get_last_error()
+        kernel.CloseHandle(job)
+        raise _startup_failure("job_assign", error, "WinError")
 
     def close() -> None:
         if not kernel.CloseHandle(job):
@@ -321,18 +370,29 @@ class OpenCodeService:
         binary = shutil.which(configured)
         if binary and (sys.platform != "win32" or Path(binary).suffix.lower() == ".exe"):
             return Path(binary).resolve()
-        raise OpenCodeServiceError(f"OpenCode {OPENCODE_VERSION} executable was not found. Run `lh engine install`.")
+        raise OpenCodeServiceError(
+            f"OpenCode {OPENCODE_VERSION} executable was not found. Run `lh engine install`.", code="binary_missing",
+        )
 
     def client(self) -> OpenCodeClient:
         with self._lock:
             if self._client and self._process and self._process.poll() is None:
                 return self._client
-            self._stop()
+            try:
+                self._stop()
+            except OSError as exc:
+                raise _os_failure("cleanup", exc) from None
             if self._settings.basic_engine != "opencode":
-                raise OpenCodeServiceError("OpenCode is disabled for this LightHouse instance.")
+                raise OpenCodeServiceError("OpenCode is disabled for this LightHouse instance.", code="disabled")
             if not (self.model_id and self._settings.model_base_url.strip() and self._settings.model_api_key.strip()):
-                raise OpenCodeServiceError("Run `lh login` to select an OpenAI-compatible tool-capable model for OpenCode.")
-            binary = self._binary()
+                raise OpenCodeServiceError(
+                    "Run `lh login` to select an OpenAI-compatible tool-capable model for OpenCode.",
+                    code="model_not_configured",
+                )
+            try:
+                binary = self._binary()
+            except OSError as exc:
+                raise _os_failure("binary_lookup", exc) from None
             try:
                 self._start(binary)
             except BaseException as exc:
@@ -340,51 +400,68 @@ class OpenCodeService:
                     self._stop()
                 except OSError:
                     exc.add_note("LightHouse could not completely clean up the private OpenCode service.")
-                if isinstance(exc, OSError):
-                    raise OpenCodeServiceError("LightHouse could not start the private OpenCode process.") from None
                 raise
             assert self._client is not None
             return self._client
 
     def _start(self, binary: Path) -> None:
-        profile = self.state_root / "profiles" / self.profile_id[:_STATE_DIRECTORY_HASH_LENGTH]
-        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Native Windows helpers add their own nested paths beneath the cache and temp directories.
-        self._temporary = tempfile.TemporaryDirectory(prefix="lh-opencode-")
-        temporary = Path(self._temporary.name)
-        self._proxy = _ModelProxy(self._settings)
-        config = temporary / "opencode.json"
-        config.write_text(json.dumps(_config(self.model_id, self._proxy.origin)), encoding="utf-8")
-        password = secrets.token_urlsafe(32)
-        env = _child_env(profile, temporary, config, password, self._proxy.token)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
-            reserved.bind((_HOST, 0))
-            port = reserved.getsockname()[1]
-        self._process = subprocess.Popen(
-            [str(binary), "serve", "--stdio", "--hostname", _HOST, "--port", str(port)],
-            cwd=temporary / "home", env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-        )
-        if sys.platform == "win32":
-            self._close_job = _windows_job(self._process)
-        self._client = OpenCodeClient(f"http://{_HOST}:{port}", password)
+        stage: OpenCodeStartupStage = "instance_state"
+        try:
+            profile = self.state_root / "profiles" / self.profile_id[:_STATE_DIRECTORY_HASH_LENGTH]
+            profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Native Windows helpers add their own nested paths beneath the cache and temp directories.
+            stage = "temporary_directory"
+            self._temporary = tempfile.TemporaryDirectory(prefix="lh-opencode-")
+            temporary = Path(self._temporary.name)
+            stage = "model_proxy"
+            self._proxy = _ModelProxy(self._settings)
+            stage = "write_config"
+            config = temporary / "opencode.json"
+            config.write_text(json.dumps(_config(self.model_id, self._proxy.origin)), encoding="utf-8")
+            stage = "child_environment"
+            password = secrets.token_urlsafe(32)
+            env = _child_env(profile, temporary, config, password, self._proxy.token)
+            stage = "loopback_bind"
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+                reserved.bind((_HOST, 0))
+                port = reserved.getsockname()[1]
+            stage = "create_process"
+            self._process = subprocess.Popen(
+                [str(binary), "serve", "--stdio", "--hostname", _HOST, "--port", str(port)],
+                cwd=temporary / "home", env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            if sys.platform == "win32":
+                stage = "job_create"
+                self._close_job = _windows_job(self._process)
+            stage = "initialize_client"
+            self._client = OpenCodeClient(f"http://{_HOST}:{port}", password)
+            stage = "verify_api"
+            self._await_ready(self._process, self._client)
+        except OSError as exc:
+            raise _os_failure(stage, exc) from None
+
+    def _await_ready(self, process: subprocess.Popen[bytes], client: OpenCodeClient) -> None:
         deadline = time.monotonic() + self._startup_timeout
         verified_process = False
         while time.monotonic() < deadline:
-            if self._process.poll() is not None:
-                raise OpenCodeServiceError("The private OpenCode process exited during startup.")
+            if process.poll() is not None:
+                raise OpenCodeServiceError("The private OpenCode process exited during startup.", code="process_exited")
             try:
                 if not verified_process:
-                    info = self._client.info()
+                    info = client.info()
                     if info["version"] != OPENCODE_VERSION:
                         raise OpenCodeServiceError(
-                            f"LightHouse requires OpenCode {OPENCODE_VERSION}. Run `lh engine install`."
+                            f"LightHouse requires OpenCode {OPENCODE_VERSION}. Run `lh engine install`.",
+                            code="version_mismatch",
                         )
-                    if info["pid"] != self._process.pid:
-                        raise OpenCodeServiceError("The OpenCode API did not belong to the LightHouse child process.")
+                    if info["pid"] != process.pid:
+                        raise OpenCodeServiceError(
+                            "The OpenCode API did not belong to the LightHouse child process.", code="process_mismatch",
+                        )
                     verified_process = True
-                models = self._client.models()
+                models = client.models()
             except OpenCodeClientError:
                 models = []
             if len(models) == 1:
@@ -392,7 +469,9 @@ class OpenCodeService:
                 if model.get("providerID") == self.provider_id and model.get("id") == self.model_id:
                     return
             time.sleep(0.05)
-        raise OpenCodeServiceError("The private OpenCode API or its configured model did not become ready.")
+        raise OpenCodeServiceError(
+            "The private OpenCode API or its configured model did not become ready.", code="startup_timeout",
+        )
 
     def _stop(self) -> None:
         if self._process is not None:

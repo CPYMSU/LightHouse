@@ -24,11 +24,13 @@ class _ActorRequest(_StrictModel):
 
 class _AutoAuthorizeRequest(_ActorRequest):
     background: bool = True
+    scope: Literal["conversation"] | None = None
 
 
 class _EnginePermissionRequest(_ActorRequest):
     request_id: str = Field(min_length=1, max_length=256)
     decision: Literal["once", "auto", "reject"]
+    scope: Literal["conversation"] | None = None
 
 
 class _DirectionRequest(_ActorRequest):
@@ -104,7 +106,17 @@ def create_app(
         reply = getattr(agent_runtime, "reply_permission", None)
         if not callable(reply):
             raise HTTPException(status_code=409, detail="This engine uses LightHouse operation approvals")
+        if payload.decision == "auto" and payload.scope != "conversation":
+            raise HTTPException(status_code=409, detail="Open the updated LightHouse terminal to approve this conversation")
         return reply(run_id, actor=payload.actor, request_id=payload.request_id, decision=payload.decision)
+
+    @app.post("/v1/agent/conversations/{conversation_id}/revoke-approval", dependencies=[Depends(require_operator)])
+    def revoke_conversation_approval(conversation_id: str, payload: _ActorRequest) -> dict[str, bool]:
+        revoke = getattr(agent_runtime, "revoke_conversation_approval", None)
+        if not callable(revoke):
+            raise HTTPException(status_code=409, detail="This engine does not use conversation approvals")
+        revoke(conversation_id, actor=payload.actor)
+        return {"ok": True}
 
     @app.post("/v1/agent/runs/{run_id}/interrupt", dependencies=[Depends(require_operator)])
     def interrupt_run(run_id: str, payload: _ActorRequest) -> dict[str, Any]:
@@ -118,8 +130,12 @@ def create_app(
         dependencies=[Depends(require_operator)],
     )
     def auto_authorize_run(run_id: str, payload: _AutoAuthorizeRequest) -> dict[str, Any]:
-        if callable(getattr(agent_runtime, "reply_permission", None)) and agent_runtime.snapshot(run_id).get("engine") == "opencode":
+        current = agent_runtime.snapshot(run_id)
+        if current.get("engine") == "opencode":
             raise HTTPException(status_code=409, detail="Confirm the displayed request through the engine permission endpoint")
+        pending = current.get("pending_operation") or {}
+        if pending.get("auto_scope_kind") == "conversation" and payload.scope != "conversation":
+            raise HTTPException(status_code=409, detail="Open the updated LightHouse terminal to approve this conversation")
         if not payload.background:
             return agent_runtime.authorize_auto(run_id, actor=payload.actor)
 

@@ -150,7 +150,7 @@ def _permission_kind(pending: dict, project: Path) -> str | None:
     if action == "shell" and operation.get("capability") == "opencode.shell":
         exact_command = resources == [_COMMAND] and arguments.get("command") == _COMMAND
         exact_directory = arguments.get("workdir") == str(project)
-        return "shell" if exact_command and exact_directory and pending.get("auto_available") is False else None
+        return "shell" if exact_command and exact_directory else None
     if action != "edit" or operation.get("capability") != "opencode.edit" or not isinstance(resources[0], str):
         return None
     subject = Path(resources[0])
@@ -180,7 +180,7 @@ def test_acceptance_approval_rejects_shell_expansion_and_out_of_scope_edits(tmp_
     assert _permission_kind(pending("shell", [_COMMAND, "echo surprise"]), project) is None
     assert _permission_kind(pending("shell", [_COMMAND], command=_COMMAND + " && echo surprise"), project) is None
     assert _permission_kind(pending("shell", [_COMMAND], workdir=str(tmp_path)), project) is None
-    assert _permission_kind(pending("shell", [_COMMAND], auto=True), project) is None
+    assert _permission_kind(pending("shell", [_COMMAND], auto=True), project) == "shell"
     assert _permission_kind(pending("edit", ["arithmetic.py"]), project) == "edit"
     assert _permission_kind(pending("edit", [str(outside)]), project) is None
     assert _permission_kind(pending("edit", [str(project / "test_arithmetic.py")]), project) is None

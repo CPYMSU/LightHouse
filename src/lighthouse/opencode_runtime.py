@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any
@@ -15,12 +16,50 @@ from uuid import uuid4
 
 from .desktop_location import local_desktop_path
 from .models import AgentRunStatus, KernelMode, TargetKind
+from .opencode_service import OpenCodeServiceError
+from .run_permissions import CONVERSATION_SCOPE, OPENCODE_CONVERSATION_OPERATIONS, conversation_approval_summary
 from .work_intensity import resolve_intensity
 
 
 _LIVE = {AgentRunStatus.CREATED, AgentRunStatus.RUNNING, AgentRunStatus.AWAITING_CONFIRMATION}
 _FILE_ACTIONS = {"edit", "read"}
 _TOOL_LIMIT = 256
+_REPARSE_NAME_SURROGATE = 0x20000000
+_STARTUP_FAILURES = {
+    "model_not_configured": ("model", "Run lh login to configure a model and save its API key for OpenCode."),
+    "invalid_model_url": ("model", "Run lh login to select an HTTPS or local HTTP model endpoint."),
+    "disabled": ("configuration", "OpenCode is disabled for this instance. Check lh engine status."),
+    "binary_missing": ("binary", "The OpenCode executable is missing. Rerun the installer or run lh engine install."),
+    "version_mismatch": ("binary", "The installed OpenCode version differs from the required version. Run lh engine install."),
+    "startup_os_error": ("process", "The private OpenCode process could not launch"),
+    "job_assignment_failed": ("process", "Windows could not supervise the OpenCode process"),
+    "process_exited": (
+        "process", "The private OpenCode process exited during startup. Run lh engine probe for the startup diagnostic.",
+    ),
+    "process_mismatch": (
+        "process", "LightHouse could not verify the local OpenCode process. Run lh engine probe to check it.",
+    ),
+    "startup_timeout": (
+        "readiness", "The private OpenCode API or model did not become ready in time. Run lh engine probe to check startup.",
+    ),
+}
+_STARTUP_STAGES = {
+    "binary_lookup": "locating the executable",
+    "cleanup": "cleaning up the previous process",
+    "instance_state": "preparing local state",
+    "temporary_directory": "creating its temporary directory",
+    "model_proxy": "starting the local model proxy",
+    "write_config": "writing its private configuration",
+    "child_environment": "preparing the process environment",
+    "loopback_bind": "opening its private loopback port",
+    "create_process": "launching the child process",
+    "initialize_client": "initializing the local API client",
+    "verify_api": "checking the local API",
+    "job_create": "creating Windows process supervision",
+    "job_limits": "configuring Windows process supervision",
+    "job_assign": "assigning Windows process supervision",
+    "job_close": "closing Windows process supervision",
+}
 _SESSION_PERMISSIONS = [
     {"action": "*", "resource": "*", "effect": "deny"},
     {"action": "read", "resource": "*", "effect": "allow"},
@@ -47,11 +86,13 @@ class _Turn:
     session_id: str = ""
     message_id: str = ""
     pending: dict[str, Any] | None = None
-    scope: tuple[str, tuple[str, ...]] | None = None
+    pending_source: Any = None
     handled_permissions: set[str] = field(default_factory=set)
+    unresolved_permissions: set[str] = field(default_factory=set)
     pending_projection: tuple[str, float] | None = None
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     omitted_tools: bool = False
+    recovered: bool = False
     thread: Thread | None = None
 
 
@@ -68,6 +109,7 @@ class OpenCodeAgentRuntime:
         self.poll_interval = poll_interval
         self.timeout = timeout
         self._lock = RLock()
+        self._approval_lock = RLock()
         self._turns: dict[str, _Turn] = {}
         self._active: dict[Path, str] = {}
         self._stopping = False
@@ -80,6 +122,10 @@ class OpenCodeAgentRuntime:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, "
                 "actor TEXT NOT NULL, workspace TEXT NOT NULL, session TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_approvals (id TEXT PRIMARY KEY, "
+                "actor TEXT NOT NULL, workspace TEXT NOT NULL, session TEXT NOT NULL, root TEXT NOT NULL)"
             )
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS inflight (cwd TEXT PRIMARY KEY, "
@@ -111,6 +157,71 @@ class OpenCodeAgentRuntime:
             raise ValueError("OpenCode workspace is outside the target's allowed roots.")
         workspace_key = "\n".join((workspace.name, target.name, os.path.normcase(str(cwd))))
         return cwd, workspace_key, target.id
+
+    def _current_workspace_matches(self, turn: _Turn) -> bool:
+        if not self._same_profile(turn.profile_id):
+            return False
+        workspace_id = self.repository.get_agent_run(turn.run_id).workspace_id
+        try:
+            return self._workspace(workspace_id) == (turn.cwd, turn.workspace_key, turn.target_id)
+        except KeyError:
+            # A recovered Basic run may predate the recreated in-memory workspace registry.
+            return turn.recovered and _unchanged_directory(turn.cwd)
+        except ValueError:
+            return False
+
+    def _conversation_approved(self, turn: _Turn) -> bool:
+        with closing(self._database()) as connection:
+            approved = connection.execute(
+                "SELECT 1 FROM conversation_approvals WHERE id = ? AND actor = ? AND workspace = ? "
+                "AND session = ? AND root = ?",
+                (turn.conversation_id, turn.actor, _pack_binding(turn), turn.session_id, os.path.normcase(str(turn.cwd))),
+            ).fetchone()
+        return approved is not None
+
+    def _remember_approval(self, turn: _Turn) -> None:
+        with closing(self._database()) as connection, connection:
+            written = connection.execute(
+                "INSERT OR REPLACE INTO conversation_approvals "
+                "SELECT id, actor, workspace, session, ? FROM conversations "
+                "WHERE id = ? AND actor = ? AND workspace = ? AND session = ?",
+                (os.path.normcase(str(turn.cwd)), turn.conversation_id, turn.actor, _pack_binding(turn), turn.session_id),
+            )
+            if written.rowcount != 1:
+                raise ValueError("OpenCode conversation identity changed.")
+
+    @staticmethod
+    def _public_approval(turn: _Turn) -> dict[str, Any]:
+        return {
+            "kind": CONVERSATION_SCOPE, "conversation_id": turn.conversation_id,
+            "roots": [str(turn.cwd)], "operations": sorted(OPENCODE_CONVERSATION_OPERATIONS),
+        }
+
+    def revoke_conversation_approval(self, conversation_id: str, *, actor: str) -> dict[str, Any]:
+        with self._approval_lock, self._lock:
+            with closing(self._database()) as connection, connection:
+                owner = connection.execute("SELECT actor FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+                turns = [turn for turn in self._turns.values() if turn.conversation_id == conversation_id]
+                owner_actor = owner[0] if owner else None
+                if owner_actor is None and turns:
+                    owner_actor = turns[0].actor
+                if owner_actor is not None and owner_actor != actor:
+                    raise PermissionError("only the conversation actor may revoke Full Access")
+                revoked = connection.execute(
+                    "DELETE FROM conversation_approvals WHERE id = ? AND actor = ?", (conversation_id, actor),
+                ).rowcount != 0
+            for turn in turns:
+                if self.repository.get_agent_run(turn.run_id).status in _LIVE:
+                    self.repository.update_agent_run(turn.run_id, auto_confirm=False, auto_scope={})
+                    self._checkpoint(turn)
+        if owner_actor is None:
+            native_revoke = getattr(self.native, "revoke_conversation_approval", None)
+            if callable(native_revoke):
+                try:
+                    native_revoke(conversation_id, actor=actor)
+                except KeyError:
+                    pass
+        return {"conversation_id": conversation_id, "revoked": revoked}
 
     def _profile(self) -> str:
         # The supervisor identity excludes the provider key and changes with the route.
@@ -149,6 +260,8 @@ class OpenCodeAgentRuntime:
         cwd, workspace_key, target_id = self._workspace(workspace_id)
         try:
             profile = self._profile()
+        except OpenCodeServiceError as exc:
+            raise ValueError(_public_startup_failure(exc)["message"]) from None
         except RuntimeError:
             raise ValueError("Run lh login to configure the OpenCode model.") from None
         with self._lock:
@@ -193,6 +306,8 @@ class OpenCodeAgentRuntime:
                 run_id=turn.run_id, task=task, workspace_id=workspace_id, actor=actor,
                 mode=mode, max_steps=max_steps, auto_confirm=False,
             )
+            if self._conversation_approved(turn):
+                self.repository.update_agent_run(turn.run_id, auto_confirm=True, auto_scope=self._public_approval(turn))
             self.repository.append_agent_step(turn.run_id, "run_created", {"engine": "opencode"})
             if policy.name != "balanced":
                 self.repository.append_agent_step(
@@ -249,11 +364,11 @@ class OpenCodeAgentRuntime:
         workspace_key, profile = _unpack_binding(stored[2])
         turn = _Turn(
             run_id, snapshot["conversation"]["id"], saved["actor"], workspace_key,
-            Path(stored[1]), stored[3], profile, session_id=stored[4], message_id=stored[5],
+            Path(stored[1]), stored[3], profile, session_id=stored[4], message_id=stored[5], recovered=True,
         )
         turn.tools = {item["id"]: item for item in snapshot["engine_tools"]}
         turn.omitted_tools = snapshot.get("engine_tools_truncated", False)
-        # Approvals and Auto grants always require the current engine generation.
+        # Approval intent survives a restart. An individual reply is never sent twice.
         status = AgentRunStatus(saved["status"])
         needs_recovery = status in _LIVE
         same_profile = self._same_profile(turn.profile_id)
@@ -269,6 +384,15 @@ class OpenCodeAgentRuntime:
         )
         for step in snapshot["steps"]:
             self.repository.append_agent_step(run_id, step["kind"], step["payload"])
+            if step["kind"] in {"engine_permission_sending", "engine_permission"}:
+                request_id = step["payload"]["request_id"]
+                turn.handled_permissions.add(request_id)
+                if step["kind"] == "engine_permission_sending":
+                    turn.unresolved_permissions.add(request_id)
+                else:
+                    turn.unresolved_permissions.discard(request_id)
+        if needs_recovery and same_profile and self._current_workspace_matches(turn) and self._conversation_approved(turn):
+            self.repository.update_agent_run(run_id, auto_confirm=True, auto_scope=self._public_approval(turn))
         self._turns[run_id] = turn
         if needs_recovery and not same_profile:
             self.repository.update_agent_run(
@@ -367,12 +491,12 @@ class OpenCodeAgentRuntime:
                 if turn.stop.is_set():
                     if not turn.message_id:
                         self._finish(turn, AgentRunStatus.CANCELLED, "OpenCode run interrupted.")
-                    else:
-                        turn.client = self.service.client()
+                    elif self._connect_engine(turn):
                         self._abort(turn)
                         self._finish(turn, AgentRunStatus.CANCELLED, "OpenCode run interrupted. Check any actions that already started.")
                     return
-                turn.client = self.service.client()
+                if not self._connect_engine(turn):
+                    return
                 if turn.stop.is_set() and task is not None:
                     self._finish(turn, AgentRunStatus.CANCELLED, "OpenCode run interrupted before submission.")
                     return
@@ -440,6 +564,24 @@ class OpenCodeAgentRuntime:
             with self._lock:
                 self._release(turn)
 
+    def _connect_engine(self, turn: _Turn) -> bool:
+        with self._lock:
+            self.repository.append_agent_step(turn.run_id, "engine_startup", {"stage": "service", "status": "starting"})
+            self._checkpoint(turn)
+        try:
+            turn.client = self.service.client()
+        except OpenCodeServiceError as exc:
+            failure = _public_startup_failure(exc)
+            if turn.message_id:
+                failure["message"] += " This turn was already submitted. Check its outcome before starting another run here."
+            with self._lock:
+                self.repository.append_agent_step(turn.run_id, "engine_startup", failure)
+                self._finish(turn, AgentRunStatus.FAILED, failure["message"])
+            return False
+        with self._lock:
+            self.repository.append_agent_step(turn.run_id, "engine_startup", {"stage": "service", "status": "ready"})
+        return True
+
     def _release(self, turn: _Turn) -> None:
         if self._active.get(turn.cwd) == turn.run_id:
             self._active.pop(turn.cwd)
@@ -464,18 +606,22 @@ class OpenCodeAgentRuntime:
     def _sync_permission(
         self, turn: _Turn, pending: list[dict[str, Any]], messages: list[dict[str, Any]],
     ) -> None:
-        with turn.wire_lock, self._lock:
+        with turn.wire_lock, self._approval_lock:
             if turn.stop.is_set():
                 return
+            if any(item.get("id") in turn.unresolved_permissions for item in pending):
+                raise ValueError("A previous OpenCode permission reply is unresolved.")
             request = next((item for item in pending if item.get("id") not in turn.handled_permissions), None)
             if request is None:
                 turn.pending_projection = None
-                if turn.pending:
-                    turn.pending = None
-                    self.repository.update_agent_run(
-                        turn.run_id, status=AgentRunStatus.RUNNING, pending_operation_id=None,
-                    )
-                    self._checkpoint(turn)
+                with self._lock:
+                    if turn.pending:
+                        turn.pending = None
+                        turn.pending_source = None
+                        self.repository.update_agent_run(
+                            turn.run_id, status=AgentRunStatus.RUNNING, pending_operation_id=None,
+                        )
+                        self._checkpoint(turn)
                 return
             permission_id = request.get("id")
             action = request.get("action")
@@ -495,31 +641,63 @@ class OpenCodeAgentRuntime:
                     if monotonic() - turn.pending_projection[1] < 3:
                         return
             if scope is None and shell is None:
-                decision = "reject"
-            elif scope is not None and turn.scope == scope:
-                decision = "once"
-            else:
-                if turn.scope is not None:
-                    turn.scope = None
-                    self.repository.update_agent_run(turn.run_id, auto_confirm=False, auto_scope={})
-                turn.pending = {
-                    "engine": "opencode",
-                    "auto_available": scope is not None,
-                    "operation": {
-                        "id": permission_id, "capability": f"opencode.{action}", "kernel": "system",
-                        "target_id": turn.target_id, "status": "awaiting_confirmation",
-                        "envelope": {"arguments": {
-                            "action": action, "resources": list(resources),
-                            **(shell or {}),
-                        }},
-                    },
-                }
+                self._reply(turn, permission_id, "reject", automatic=True)
+                return
+            can_auto = action in OPENCODE_CONVERSATION_OPERATIONS and self._current_workspace_matches(turn)
+            if can_auto and self._conversation_approved(turn):
+                live = self._matching_permission(turn, permission_id, action, resources, request.get("source"))
+                if live is None:
+                    return
+                if shell is not None:
+                    latest = _turn_messages(turn.client.messages(turn.session_id), turn.message_id)
+                    if _shell_request(turn.cwd, live, latest) != shell:
+                        return
+                elif _file_scope(turn.cwd, action, resources) is None:
+                    self._reply(turn, permission_id, "reject", automatic=True)
+                    return
+                if self._current_workspace_matches(turn):
+                    self._reply(turn, permission_id, "once", automatic=True)
+                    return
+                can_auto = False
+            with self._lock:
+                preview = self._permission_preview(turn, permission_id, action, resources, shell, can_auto=can_auto)
+                source = request.get("source")
+                if preview == turn.pending and source == turn.pending_source:
+                    return
+                turn.pending_source = source
+                turn.pending = preview
                 self.repository.update_agent_run(
                     turn.run_id, status=AgentRunStatus.AWAITING_CONFIRMATION, pending_operation_id=permission_id,
                 )
                 self._checkpoint(turn)
-                return
-        self._reply(turn, permission_id, decision, None, automatic=True)
+
+    @staticmethod
+    def _permission_preview(
+        turn: _Turn, permission_id: str, action: str, resources: list[str], shell: dict[str, str] | None,
+        *, can_auto: bool,
+    ) -> dict[str, Any]:
+        preview = {
+            "engine": "opencode", "auto_available": can_auto,
+            "operation": {
+                "id": permission_id, "capability": f"opencode.{action}", "kernel": "system",
+                "target_id": turn.target_id, "status": "awaiting_confirmation",
+                "envelope": {"arguments": {"action": action, "resources": list(resources), **(shell or {})}},
+            },
+        }
+        if can_auto:
+            preview["auto_scope_kind"] = CONVERSATION_SCOPE
+            preview["auto_summary"] = conversation_approval_summary([str(turn.cwd)])
+        return preview
+
+    @staticmethod
+    def _matching_permission(
+        turn: _Turn, request_id: str, action: str, resources: list[str], source: Any,
+    ) -> dict[str, Any] | None:
+        return next((
+            item for item in turn.client.permissions(turn.session_id)
+            if item.get("id") == request_id and item.get("sessionID", turn.session_id) == turn.session_id
+            and item.get("action") == action and item.get("resources") == resources and item.get("source") == source
+        ), None)
 
     def authorize_auto(self, run_id: str, *, actor: str) -> dict[str, Any]:
         if self.snapshot(run_id).get("engine") != "opencode":
@@ -535,41 +713,50 @@ class OpenCodeAgentRuntime:
         turn = self._owned_turn(run_id, actor)
         if decision not in {"once", "auto", "reject"}:
             raise ValueError("Choose once, auto or reject.")
-        with turn.wire_lock:
+        with turn.wire_lock, self._approval_lock:
             with self._lock:
                 current = (turn.pending or {}).get("operation", {})
                 if turn.stop.is_set() or current.get("id") != request_id or request_id in turn.handled_permissions:
                     raise ValueError("This OpenCode permission is no longer pending.")
                 arguments = current["envelope"]["arguments"]
-                scope = _file_scope(turn.cwd, arguments["action"], arguments["resources"])
-                if decision == "auto" and scope is None:
-                    raise ValueError("Auto requires an exact file action within the workspace.")
-                if scope is None and decision != "reject" and "command" not in arguments:
-                    raise ValueError("This action is outside the authorized workspace.")
+                if decision == "auto" and not turn.pending.get("auto_available"):
+                    raise ValueError("Full Access is unavailable for this action.")
+                source = turn.pending_source
             # Explicit approval is for exactly the request displayed in the terminal.
-            live = next((item for item in turn.client.permissions(turn.session_id) if item.get("id") == request_id), None)
-            if not live or live.get("action") != arguments["action"] or live.get("resources") != arguments["resources"]:
+            live = self._matching_permission(turn, request_id, arguments["action"], arguments["resources"], source)
+            if live is None:
                 raise ValueError("This OpenCode permission has changed or is no longer pending.")
             if "command" in arguments:
                 messages = _turn_messages(turn.client.messages(turn.session_id), turn.message_id)
                 shell = _shell_request(turn.cwd, live, messages)
                 if shell is None or any(arguments[key] != value for key, value in shell.items()):
                     raise ValueError("This OpenCode command has changed or is no longer pending.")
-            self._reply(turn, request_id, decision, scope)
+            elif decision != "reject" and _file_scope(turn.cwd, live["action"], live["resources"]) is None:
+                raise ValueError("This action is outside the authorized workspace.")
+            if decision == "auto" and not self._current_workspace_matches(turn):
+                raise ValueError("The workspace has changed. Start a new conversation to grant Full Access.")
+            self._reply(turn, request_id, decision)
         return self.snapshot(run_id)
 
-    def _reply(
-        self, turn: _Turn, permission_id: str, decision: str,
-        scope: tuple[str, tuple[str, ...]] | None, *, automatic: bool = False,
-    ) -> None:
+    def _reply(self, turn: _Turn, permission_id: str, decision: str, *, automatic: bool = False) -> None:
         with turn.wire_lock:
             if turn.stop.is_set() or permission_id in turn.handled_permissions:
                 return
             turn.handled_permissions.add(permission_id)
             try:
+                with self._lock:
+                    turn.unresolved_permissions.add(permission_id)
+                    self.repository.append_agent_step(
+                        turn.run_id, "engine_permission_sending", {"request_id": permission_id, "decision": decision},
+                    )
+                    self._checkpoint(turn)
+                if turn.stop.is_set():
+                    return
                 turn.client.reply_permission(
                     turn.session_id, permission_id, "reject" if decision == "reject" else "once",
                 )
+                if decision == "auto" and not turn.stop.is_set():
+                    self._remember_approval(turn)
             except Exception:
                 turn.stop.set()
                 self._abort(turn)
@@ -580,14 +767,12 @@ class OpenCodeAgentRuntime:
                 return
             with self._lock:
                 turn.pending = None
-                if decision == "auto":
-                    turn.scope = scope
-                if decision == "reject":
-                    turn.scope = None
+                turn.pending_source = None
+                turn.unresolved_permissions.discard(permission_id)
+                approved = not turn.stop.is_set() and self._conversation_approved(turn) and self._current_workspace_matches(turn)
                 self.repository.update_agent_run(
                     turn.run_id, status=AgentRunStatus.RUNNING, pending_operation_id=None,
-                    auto_confirm=bool(turn.scope),
-                    auto_scope={"action": turn.scope[0], "resources": list(turn.scope[1])} if turn.scope else {},
+                    auto_confirm=approved, auto_scope=self._public_approval(turn) if approved else {},
                 )
                 self.repository.append_agent_step(
                     turn.run_id, "engine_permission",
@@ -603,6 +788,7 @@ class OpenCodeAgentRuntime:
         with self._lock:
             if self.repository.get_agent_run(run_id).status in _LIVE:
                 turn.stop.set()
+                self.repository.update_agent_run(run_id, auto_confirm=False, auto_scope={})
                 turn.wake.set()
             elif turn.message_id and turn.cwd not in self._active:
                 with closing(self._database()) as connection:
@@ -758,7 +944,7 @@ class OpenCodeAgentRuntime:
             if self.repository.get_agent_run(turn.run_id).status not in _LIVE:
                 return
             turn.pending = None
-            turn.scope = None
+            turn.pending_source = None
             self.repository.update_agent_run(
                 turn.run_id, status=status, pending_operation_id=None, final_message=message,
                 execution_status=execution_status, response_status="completed", goal_status=goal_status,
@@ -783,6 +969,30 @@ def _turn_messages(messages: list[dict[str, Any]], message_id: str) -> list[dict
             if item.get("type") == "idle":
                 break
     return current
+
+
+def _public_startup_failure(error: OpenCodeServiceError) -> dict[str, Any]:
+    reason = error.code
+    if not isinstance(reason, str) or reason not in _STARTUP_FAILURES:
+        reason = "service_unavailable"
+    stage, message = _STARTUP_FAILURES.get(
+        reason, ("service", "The private OpenCode service could not start. Run lh engine probe to diagnose startup."),
+    )
+    step: dict[str, Any] = {"stage": stage, "status": "failed", "reason": reason, "message": message}
+    actual_stage = error.stage
+    if isinstance(actual_stage, str) and actual_stage in _STARTUP_STAGES:
+        step["stage"] = actual_stage
+    if reason in {"startup_os_error", "job_assignment_failed"}:
+        if step["stage"] in _STARTUP_STAGES:
+            message = f"OpenCode startup failed while {_STARTUP_STAGES[step['stage']]}"
+        number, kind = error.os_error, error.os_error_kind
+        if type(number) is int and 0 < number <= 0xFFFFFFFF and kind in ("WinError", "errno"):
+            step.update({"os_error": number, "os_error_kind": kind})
+            if step["stage"] == "create_process" and kind == "WinError" and number == 5:
+                message = "Windows denied permission to start the OpenCode executable"
+            message += f" ({kind} {number})"
+        step["message"] = f"{message}. Run lh engine probe for the startup diagnostic."
+    return step
 
 
 def _pack_binding(turn: _Turn) -> str:
@@ -823,11 +1033,18 @@ def _shell_request(cwd: Path, request: dict[str, Any], messages: list[dict[str, 
 def _shell_directory(cwd: Path, requested: object) -> Path | None:
     if requested is not None and not isinstance(requested, str):
         return None
-    try:
-        workdir = (cwd / (requested or ".")).resolve(strict=True)
-    except (TypeError, OSError, RuntimeError, ValueError):
+    if not _unchanged_directory(cwd):
         return None
-    if not workdir.is_dir() or not workdir.is_relative_to(cwd):
+    try:
+        path = Path(requested or ".")
+        if (path.anchor and not path.is_absolute()) or ".." in path.parts:
+            return None
+        workdir = cwd / path
+        if not workdir.is_relative_to(cwd) or not _unchanged_directory(workdir):
+            return None
+        if not _unredirected_path(cwd, workdir.relative_to(cwd)):
+            return None
+    except (TypeError, OSError, RuntimeError, ValueError):
         return None
     return workdir
 
@@ -877,6 +1094,8 @@ def _prompt_for(cwd: Path, task: str) -> str:
 def _file_scope(cwd: Path, action: str, resources: object) -> tuple[str, tuple[str, ...]] | None:
     if action not in _FILE_ACTIONS or not isinstance(resources, list) or not 1 <= len(resources) <= 64:
         return None
+    if not _unchanged_directory(cwd):
+        return None
     paths = []
     for resource in resources:
         if (
@@ -886,12 +1105,38 @@ def _file_scope(cwd: Path, action: str, resources: object) -> tuple[str, tuple[s
             return None
         try:
             path = Path(resource)
-            if ":" in str(path.relative_to(path.anchor) if path.anchor else path):
+            if (path.anchor and not path.is_absolute()) or ".." in path.parts:
                 return None
-            destination = (cwd / path).resolve()
-            if destination == cwd or not destination.is_relative_to(cwd) or destination.is_dir():
+            parts = path.parts[1:] if path.anchor else path.parts
+            if any(":" in part or os.name == "nt" and (part.endswith((" ", ".")) or Path(part).is_reserved()) for part in parts):
+                return None
+            destination = cwd / path
+            if destination == cwd or not destination.is_relative_to(cwd):
+                return None
+            relative = destination.relative_to(cwd)
+            if not _unredirected_path(cwd, relative) or destination.is_dir() or destination.resolve() != destination:
                 return None
         except (OSError, RuntimeError, ValueError):
             return None
-        paths.append(destination.relative_to(cwd).as_posix())
+        paths.append(relative.as_posix())
     return action, tuple(sorted(set(paths)))
+
+
+def _unchanged_directory(path: Path) -> bool:
+    try:
+        return path.resolve(strict=True) == path and path.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _unredirected_path(cwd: Path, relative: Path) -> bool:
+    current = cwd
+    for part in relative.parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) & _REPARSE_NAME_SURROGATE:
+            return False
+    return True

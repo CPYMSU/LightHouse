@@ -41,12 +41,13 @@ from .mega_project_capabilities import MEGA_PROJECT_CAPABILITIES
 from .mega_projects import PostgresMegaProjectStore
 from .memory_search import PostgresMemoryFabric
 from .model_usage import PostgresModelUsageStore
-from .models import Workspace
+from .models import AgentRunStatus, ConfirmationMode, KernelMode, OperationStatus, TargetKind, Workspace
 from .neuron_adaptation import AdaptivePostgresNeuronRuntime
 from .neuron_runtime import NeuronReflexWorker
 from .provider import DisabledProvider
 from .repository import InMemoryRepository, PostgresRepository
 from .research_capabilities import RESEARCH_CAPABILITIES
+from .run_permissions import CONVERSATION_SCOPE, NATIVE_CONVERSATION_OPERATIONS, conversation_approval_summary
 from .tool_registry import PostgresToolRegistry
 from .warehouse_federation import warehouse_instance_uuid
 from .warehouse_federation_client import WarehouseFederationWorker
@@ -63,6 +64,7 @@ class _BasicConversation:
     actor: str
     workspace_id: str
     runs: deque[str] = field(default_factory=deque)
+    approval: dict[str, Any] | None = None
 
 
 class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
@@ -124,15 +126,178 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
                 _, oldest = self._conversations.popitem(last=False)
                 for removed_run in oldest.runs:
                     self._conversation_for_run.pop(removed_run, None)
+        # The client preference offers an approval prompt. Only an explicit approval creates a grant.
+        kwargs.pop("auto_confirm", None)
         return super().start(task=task, actor=actor, workspace_id=workspace_id, run_id=run_id, **kwargs)
 
     def snapshot(self, run_id: str) -> dict[str, Any]:
         snapshot = super().snapshot(run_id)
         with self._conversation_lock:
             conversation_id = self._conversation_for_run.get(run_id)
-        if conversation_id:
-            snapshot["conversation"] = {"id": conversation_id}
+            if conversation_id:
+                conversation = self._conversations[conversation_id]
+                snapshot["conversation"] = {
+                    "id": conversation_id,
+                    "approval_active": conversation.approval is not None,
+                }
+            pending = snapshot.get("pending_operation")
+            if pending is not None:
+                run = self.repository.get_agent_run(run_id)
+                scope = self._conversation_target_scope(run, conversation_id)
+                available = scope is not None and self._approval_covers(run, pending, scope)
+                pending["auto_available"] = available
+                if available:
+                    pending["auto_scope_kind"] = CONVERSATION_SCOPE
+                    pending["auto_summary"] = conversation_approval_summary(scope["allowed_roots"])
         return snapshot
+
+    def authorize_auto(self, run_id: str, *, actor: str) -> dict[str, Any]:
+        with self._conversation_lock:
+            run = self.repository.get_agent_run(run_id)
+            if actor != run.actor:
+                raise PermissionError("only the agent run actor may authorize Auto Mode")
+            if run.status != AgentRunStatus.AWAITING_CONFIRMATION or not run.pending_operation_id:
+                raise ValueError("agent run has no pending operation to authorize")
+            pending = self.kernel.snapshot(run.pending_operation_id)
+            conversation_id = self._conversation_for_run.get(run_id)
+            scope = self._conversation_target_scope(run, conversation_id)
+            if scope is None or not self._approval_covers(run, pending, scope):
+                raise ValueError("This operation requires individual approval.")
+            conversation = self._conversations[conversation_id]
+            conversation.approval = scope
+            self.repository.update_agent_run(run_id, status=AgentRunStatus.RUNNING, auto_confirm=True, auto_scope=scope)
+            operation = pending["operation"]
+            details = {"actor": actor, "operation_id": operation["id"], "scope": scope}
+            self.repository.append_agent_step(run_id, "auto_scope_granted", {
+                **details, "capability": operation["capability"], "target_id": operation["target_id"],
+            })
+        try:
+            self.kernel.confirm(operation["id"], actor=actor)
+        except Exception:
+            with self._conversation_lock:
+                if conversation.approval is scope:
+                    self._clear_approval(conversation)
+                self.repository.update_agent_run(run_id, status=AgentRunStatus.AWAITING_CONFIRMATION)
+            raise
+        self.repository.append_agent_step(run_id, "auto_confirmation", details)
+        return self.advance(run_id)
+
+    def revoke_conversation_approval(self, conversation_id: str, *, actor: str) -> None:
+        with self._conversation_lock:
+            conversation = self._conversations.get(conversation_id)
+            if conversation is None:
+                return
+            if actor != conversation.actor:
+                raise PermissionError("only the conversation actor may revoke its approval")
+            self._clear_approval(conversation)
+
+    def _clear_approval(self, conversation: _BasicConversation) -> None:
+        conversation.approval = None
+        for run_id in conversation.runs:
+            try:
+                run = self.repository.get_agent_run(run_id)
+            except KeyError:
+                continue
+            if run.auto_scope.get("kind") == CONVERSATION_SCOPE:
+                self.repository.update_agent_run(run_id, auto_confirm=False, auto_scope={})
+
+    def _conversation_target_scope(self, run, conversation_id: str | None) -> dict[str, Any] | None:
+        conversation = self._conversations.get(conversation_id) if conversation_id else None
+        if conversation is None or (conversation.actor, conversation.workspace_id) != (run.actor, run.workspace_id):
+            return None
+        workspace = self.repository.get_workspace(run.workspace_id)
+        if workspace.system_target_id is None:
+            return None
+        target = self.kernel.repository.get_target(workspace.system_target_id)
+        transport = str(target.config.get("transport") or "local").strip().lower()
+        if not target.active or target.kind != TargetKind.SYSTEM or transport != "local":
+            return None
+        try:
+            configured_cwd = Path(str(target.config.get("default_cwd") or "")).expanduser()
+            if not configured_cwd.is_absolute():
+                return None
+            cwd = configured_cwd.resolve(strict=True)
+            configured_roots = [Path(str(root)).expanduser() for root in target.config.get("allowed_roots") or [cwd]]
+            if any(not root.is_absolute() for root in configured_roots):
+                return None
+            roots = {root.resolve() for root in configured_roots}
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not cwd.is_dir():
+            return None
+        allowed_roots = {
+            cwd if cwd.is_relative_to(root) else root
+            for root in roots
+            if cwd.is_relative_to(root) or root.is_relative_to(cwd)
+        }
+        if not allowed_roots:
+            return None
+        return {
+            "kind": CONVERSATION_SCOPE,
+            "conversation_id": conversation_id,
+            "actor": run.actor,
+            "workspace_id": run.workspace_id,
+            "target_id": target.id,
+            "kernel": KernelMode.SYSTEM.value,
+            "allowed_capabilities": sorted(NATIVE_CONVERSATION_OPERATIONS),
+            "allowed_roots": sorted(str(root) for root in allowed_roots),
+            "target_roots": sorted(str(root) for root in roots),
+            "cwd": str(cwd),
+        }
+
+    def _approval_covers(self, run, pending: dict[str, Any], scope: dict[str, Any]) -> bool:
+        operation = pending["operation"]
+        envelope = operation["envelope"]
+        name = operation["capability"]
+        if (
+            name not in NATIVE_CONVERSATION_OPERATIONS
+            or operation["status"] != OperationStatus.AWAITING_CONFIRMATION.value
+            or operation["kernel"] != KernelMode.SYSTEM.value
+            or operation["workspace_id"] != run.workspace_id
+            or operation["target_id"] != scope["target_id"]
+            or operation["actor"] != run.actor
+            or envelope.get("source_run_id") != run.id
+        ):
+            return False
+        capability = self.kernel.registry.get(name)
+        if capability.confirmation != ConfirmationMode.EXPLICIT:
+            return False
+        roots = [Path(root) for root in scope["allowed_roots"]]
+        target = self.kernel.repository.get_target(operation["target_id"])
+        arguments = envelope["arguments"]
+        try:
+            if capability.executor == "project_file":
+                _cwd, destination, _roots = ProjectFileExecutor._resolve_destination(target, arguments.get("path"))
+                ProjectFileExecutor._reject_redirects(destination)
+                resolved = destination.resolve()
+                return resolved != Path(scope["cwd"]) and any(resolved.is_relative_to(root) for root in roots)
+            if capability.executor == "system":
+                raw_cwd = str(arguments.get("cwd") or target.config.get("default_cwd") or scope["cwd"]).strip()
+                requested_cwd = Path(raw_cwd)
+                if not requested_cwd.is_absolute():
+                    return False
+                if str(target.config.get("platform") or "").lower() == "windows":
+                    requested_cwd = Path(os.path.expandvars(raw_cwd)).expanduser()
+                cwd = requested_cwd.resolve(strict=True)
+                return cwd.is_dir() and any(cwd.is_relative_to(root) for root in roots)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return False
+
+    def _auto_scope_for_operation(self, run, operation: dict[str, Any]) -> dict[str, Any] | None:
+        with self._conversation_lock:
+            conversation_id = self._conversation_for_run.get(run.id)
+            conversation = self._conversations.get(conversation_id) if conversation_id else None
+            if conversation is None or conversation.approval is None:
+                return None
+            scope = self._conversation_target_scope(run, conversation_id)
+            if scope != conversation.approval:
+                self._clear_approval(conversation)
+                return None
+            if not self._approval_covers(run, operation, scope):
+                return None
+            self.repository.update_agent_run(run.id, auto_confirm=True, auto_scope=scope)
+            return scope
 
     def _conversation_history(self, run_id: str, actor: str, workspace_id: str) -> list[str]:
         with self._conversation_lock:

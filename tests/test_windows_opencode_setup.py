@@ -1,7 +1,9 @@
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import subprocess
 from unittest.mock import Mock
 import zipfile
 
@@ -69,9 +71,97 @@ def test_already_installed_uses_verified_binary_and_keeps_config_bytes(windows_c
     before = windows_config.read_bytes()
     blocked = Mock(side_effect=AssertionError("no download is needed for the verified binary"))
     monkeypatch.setattr(opencode_install.httpx, "stream", blocked)
+    reset = Mock(return_value=True)
+    monkeypatch.setattr(opencode_install, "_reset_windows_acl", reset)
     assert opencode_install.main(["--prepare-windows"]) == 0
     assert windows_config.read_bytes() == before
     blocked.assert_not_called()
+    reset.assert_called_once_with(opencode_install.managed_opencode_path())
+
+
+def test_cached_executable_is_republished_offline_if_acl_reset_is_denied(windows_config, release, monkeypatch):
+    binary, requests = release
+    assert opencode_install.main(["--prepare-windows"]) == 0
+    installed = opencode_install.managed_opencode_path()
+    original_file = installed.stat().st_ino
+    monkeypatch.setattr(opencode_install, "_reset_windows_acl", Mock(return_value=False))
+    assert opencode_install.main(["--prepare-windows"]) == 0
+    assert len(requests) == 1
+    assert installed.read_bytes() == binary
+    assert installed.stat().st_ino != original_file
+
+
+def test_unreadable_cache_is_replaced_after_a_verified_download(windows_config, release, monkeypatch):
+    binary, requests = release
+    installed = opencode_install.managed_opencode_path()
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"unverified cache")
+    compare = opencode_install._has_digest
+
+    def cache_denied(path, digest):
+        if path == installed:
+            raise PermissionError(13, "Cannot read cache")
+        return compare(path, digest)
+
+    monkeypatch.setattr(opencode_install, "_has_digest", cache_denied)
+    assert opencode_install.main(["--prepare-windows"]) == 0
+    assert len(requests) == 1
+    assert installed.read_bytes() == binary
+
+
+def test_denied_cache_repair_preserves_configuration_and_binary(windows_config, release, monkeypatch, capsys):
+    binary, requests = release
+    installed = opencode_install.managed_opencode_path()
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(binary)
+    config = windows_config.read_bytes()
+    monkeypatch.setattr(opencode_install, "_reset_windows_acl", Mock(return_value=False))
+    monkeypatch.setattr(opencode_install.shutil, "copyfile", Mock(side_effect=PermissionError(13, "Cannot update cache")))
+    assert opencode_install.main(["--prepare-windows"]) == 1
+    assert windows_config.read_bytes() == config
+    assert installed.read_bytes() == binary
+    assert list(installed.parent.iterdir()) == [installed]
+    assert not requests
+    assert "Access was denied while updating the managed OpenCode executable" in capsys.readouterr().out
+
+
+def test_cached_hardlink_is_replaced_without_touching_the_other_file(windows_config, release, monkeypatch):
+    binary, requests = release
+    custom = windows_config.parent / "custom.exe"
+    custom.write_bytes(binary)
+    installed = opencode_install.managed_opencode_path()
+    installed.parent.mkdir(parents=True)
+    installed.hardlink_to(custom)
+    reset = Mock(side_effect=AssertionError("resetting a hardlink ACL would also change the other file"))
+    monkeypatch.setattr(opencode_install, "_reset_windows_acl", reset)
+    assert opencode_install.main(["--prepare-windows"]) == 0
+    assert not requests
+    assert installed.read_bytes() == custom.read_bytes() == binary
+    assert installed.stat().st_ino != custom.stat().st_ino
+    reset.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="checks real Windows discretionary ACL inheritance")
+def test_fresh_and_repaired_managed_executables_inherit_the_parent_acl(windows_config, release):
+    assert opencode_install.main(["--prepare-windows"]) == 0
+    installed = opencode_install.managed_opencode_path()
+    sibling = installed.with_name("acl-comparison.tmp")
+    sibling.touch()
+    acl_tool = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+
+    def acl(path):
+        output = subprocess.check_output([str(acl_tool), str(path)], text=True).removeprefix(str(path))
+        # Propagation flags are immaterial to a file and can be retained by icacls /reset.
+        return tuple(
+            entry.strip().replace("(OI)", "").replace("(CI)", "")
+            for entry in output.splitlines() if ":(" in entry
+        )
+
+    assert acl(installed) == acl(sibling)
+    subprocess.run([str(acl_tool), str(installed), "/deny", "*S-1-1-0:(X)", "/Q"], check=True, capture_output=True)
+    assert any("(DENY)" in entry for entry in acl(installed))
+    assert opencode_install.main(["--prepare-windows"]) == 0
+    assert acl(installed) == acl(sibling)
 
 
 @pytest.mark.parametrize(("settings", "override"), [
