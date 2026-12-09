@@ -60,6 +60,7 @@ class Settings:
     rust_kernel_binary: str = ""
     database_managed: bool = False
     database_unavailable: bool = False
+    database_configured: bool = False
 
     @property
     def database_mode(self) -> str:
@@ -71,6 +72,11 @@ class Settings:
         if self.database_url:
             state = "ready"
             next_step = "PostgreSQL is active."
+        elif setup_supported and self.database_configured:
+            next_step = (
+                "Run `lh database install --existing` locally to enable the saved PostgreSQL connection. "
+                "Run `lh database install` to set up private PostgreSQL."
+            )
         elif setup_supported:
             next_step = (
                 "Run `lh database install` locally to enable private PostgreSQL. "
@@ -82,7 +88,7 @@ class Settings:
         return {
             "mode": self.database_mode,
             "state": state,
-            "configured": bool(self.database_url or self.database_unavailable),
+            "configured": bool(self.database_url or self.database_configured or self.database_unavailable),
             "managed": self.database_managed,
             "setup_supported": setup_supported,
             "next_step": next_step,
@@ -94,7 +100,7 @@ class Settings:
         configured_database = str(local.get("database_url") or "").strip()
         environment_database = os.environ.get("LIGHTHOUSE_DATABASE_URL", "").strip()
         if sys.platform == "win32" and local.get("platform") == "windows":
-            database_url = configured_database
+            database_url = configured_database if local.get("database_enabled") is True else ""
         else:
             database_url = environment_database or configured_database
         if not database_url and sys.platform != "win32" and local.get("database_mode") != "basic":
@@ -117,6 +123,7 @@ class Settings:
         instance_name = os.environ.get("LIGHTHOUSE_INSTANCE_NAME", "").strip() or str(local.get("instance_name") or instance_id).strip()
         return cls(
             database_url=database_url,
+            database_configured=bool(configured_database),
             database_managed=bool(configured_database and database_url == configured_database and local.get("database_managed")),
             api_key=api_key,
             host=os.environ.get("LIGHTHOUSE_HOST", str(local.get("host") or "127.0.0.1")),

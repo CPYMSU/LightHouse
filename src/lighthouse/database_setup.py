@@ -23,7 +23,7 @@ from .instances import base_config_path
 
 _DATABASE_KEYS = (
     "database_url", "database_managed", "database_port", "postgres_bin",
-    "postgres_data_dir", "database_mode",
+    "postgres_data_dir", "database_mode", "database_enabled",
 )
 
 
@@ -168,6 +168,15 @@ def _health(url: str) -> dict[str, Any] | None:
     return None
 
 
+def _require_healthy_service(url: str) -> dict[str, Any]:
+    health = _health(url)
+    if health and health.get("runtime_id") and health.get("database_mode") in ("basic", "postgres"):
+        return health
+    raise DatabaseSetupError(
+        "Start the default LightHouse API and check `lh doctor` before enabling PostgreSQL."
+    )
+
+
 def _stop_owned_server(home: Path) -> None:
     # Task Scheduler can end PowerShell while its Start-Process child keeps listening.
     marker = home / "service-id.txt"
@@ -268,7 +277,7 @@ def _write_database_config(path: Path, database: dict[str, Any], staging: Path, 
 
 
 def _activate_database(path: Path, url: str, before: dict[str, Any], candidate: dict[str, Any], staging: Path, sid: str) -> dict[str, Any]:
-    previous_health = _health(url) or {}
+    previous_health = _require_healthy_service(url)
     _stop_service(url, path.parent)
     updated = False
     try:
@@ -294,26 +303,37 @@ def _activate_database(path: Path, url: str, before: dict[str, Any], candidate: 
         raise DatabaseSetupError(message) from None
 
 
-def install_database(*, external: bool) -> dict[str, Any]:
+def install_database(*, external: bool = False, existing: bool = False) -> dict[str, Any]:
     external_url = os.environ.get("LIGHTHOUSE_DATABASE_URL", "").strip() if external else ""
     if external and not external_url.startswith(("postgresql://", "postgres://")):
         raise DatabaseSetupError("Set LIGHTHOUSE_DATABASE_URL to a PostgreSQL connection URL before running `lh database install --external`.")
 
     try:
         path, url = _default_windows_config()
+        _require_healthy_service(url)
         with _setup_lock(path.parent), tempfile.TemporaryDirectory(
             prefix=".database-setup-", dir=path.parent, ignore_cleanup_errors=True
         ) as temporary:
             staging = Path(temporary)
+            before = _database_config(load_config(path))
+            if existing and not str(before.get("database_url") or "").strip():
+                raise DatabaseSetupError(
+                    "There is no saved PostgreSQL connection. Run `lh database install` for private PostgreSQL "
+                    "or use `lh database install --external` to choose an existing server."
+                )
             sid = _current_user_sid()
             _protect(staging, sid, directory=True)
-            before = _database_config(load_config(path))
-            candidate_path = staging / "candidate.json"
-            save_config(candidate_path, before)
-            _prepare_database(path.parent, candidate_path, external_url)
-            candidate = _database_config(load_config(candidate_path))
-            candidate_path.unlink()
+            candidate = before.copy()
+            if not existing or before.get("database_managed"):
+                candidate_path = staging / "candidate.json"
+                save_config(candidate_path, before)
+                _prepare_database(path.parent, candidate_path, external_url)
+                candidate = _database_config(load_config(candidate_path))
+                candidate_path.unlink()
+            if existing:
+                candidate["database_url"] = before["database_url"]
             candidate.pop("database_mode", None)
+            candidate["database_enabled"] = True
             _validate_database(candidate)
             _activate_database(path, url, before, candidate, staging, sid)
     except KeyboardInterrupt:

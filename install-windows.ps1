@@ -6,9 +6,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-# A new installation starts the application and API before the user chooses PostgreSQL.
-$ApplicationCoreUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-core.ps1?v=1.8.0&rev=optional-database-1'
-$ServiceInstallerUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-service.ps1?v=1.8.0&rev=optional-database-1'
+# Installs and upgrades start the application and API in basic mode.
+$ApplicationCoreUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-core.ps1?v=1.8.0&rev=basic-install-1'
+$ServiceInstallerUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-service.ps1?v=1.8.0&rev=basic-install-1'
 
 if ($env:LIGHTHOUSE_BOOTSTRAP_VALIDATE -eq '1') {
     Write-Output 'LightHouse Windows bootstrap OK'
@@ -104,7 +104,7 @@ try {
     }
     Sync-LightHouseCommandPath
 
-    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $serviceFile -Stage Finalize
+    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $serviceFile -Stage Finalize -ExpectBasic
     if ($LASTEXITCODE -ne 0) {
         throw "LightHouse background startup exited with code $LASTEXITCODE"
     }
