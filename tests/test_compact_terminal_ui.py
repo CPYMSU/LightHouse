@@ -64,6 +64,22 @@ def test_compact_header_keeps_the_project_name_and_help_on_narrow_terminals():
     assert output.getvalue().splitlines() == ["╲◆╱  LightHouse 1.8.0", " ║   demo  ·  /help", ""]
 
 
+def test_compact_recovery_notifies_once_when_a_fresh_conversation_is_needed():
+    ui, output = _terminal()
+    snapshot = {
+        "engine": "opencode",
+        "run": {"id": "current-run", "status": "running"},
+        "steps": [{"kind": "engine_reconciled", "payload": {
+            "previous_run_id": "interrupted-run", "new_conversation": True,
+        }}],
+    }
+    seen = ui.render_run(snapshot)
+    ui.render_run(snapshot, seen=seen)
+    assert output.getvalue().splitlines() == [
+        "Previous run interrupted. Starting a new conversation.", "Working…",
+    ]
+
+
 def test_compact_failure_and_warning_remain_actionable_without_duplication():
     ui, output = _terminal()
     error = "HTTP 401. Run lh model-key to replace the key."

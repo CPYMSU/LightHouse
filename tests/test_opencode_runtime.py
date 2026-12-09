@@ -39,6 +39,7 @@ class Engine:
         self.launch_error = None
         self.prompt_error = False
         self.inbox = {}
+        self.active = {}
 
     def client(self):
         assert self.launch.wait(3)
@@ -89,7 +90,7 @@ class Engine:
             self.cancelled.append(message_id)
 
     def active_sessions(self):
-        return {}
+        return deepcopy(self.active)
 
     def permissions(self, session_id):
         with self.state:
@@ -151,6 +152,17 @@ def wait_status(runtime, run_id, status):
 
 def start(runtime, **kwargs):
     return runtime.start(task="Fixture task", workspace_id="workspace", actor="operator", **kwargs)
+
+
+def copy_engine_state(engine, state_root):
+    restarted = Engine(state_root)
+    state_root.mkdir()
+    with sqlite3.connect(engine.state_root / "lighthouse-sessions.sqlite3") as old:
+        with sqlite3.connect(state_root / "lighthouse-sessions.sqlite3") as new:
+            old.backup(new)
+    restarted.sessions = deepcopy(engine.sessions)
+    restarted.log = deepcopy(engine.log)
+    return restarted
 
 
 def final(text="Answer"):
@@ -528,13 +540,7 @@ def test_restart_recovers_a_journaled_turn_without_replaying_approved_requests(t
     engine.request(session_id, "per_before_crash", "edit", ["before.txt"])
     wait_status(original, run_id, "awaiting_confirmation")
     original.reply_permission(run_id, actor="operator", request_id="per_before_crash", decision="auto")
-    restored_engine = Engine(tmp_path / "new-state")
-    restored_engine.state_root.mkdir()
-    with sqlite3.connect(engine.state_root / "lighthouse-sessions.sqlite3") as old:
-        with sqlite3.connect(restored_engine.state_root / "lighthouse-sessions.sqlite3") as new:
-            old.backup(new)
-    restored_engine.sessions = deepcopy(engine.sessions)
-    restored_engine.log = deepcopy(engine.log)
+    restored_engine = copy_engine_state(engine, tmp_path / "new-state")
     restored_engine.requests[session_id] = [
         {"id": "per_before_crash", "sessionID": session_id, "action": "edit", "resources": ["before.txt"]},
         {"id": "per_after_crash", "sessionID": session_id, "action": "edit", "resources": ["after.txt"]},
@@ -552,3 +558,155 @@ def test_restart_recovers_a_journaled_turn_without_replaying_approved_requests(t
         assert not restored_engine.submitted
     finally:
         restored.shutdown()
+
+
+@pytest.fixture
+def orphaned_turn(tmp_path):
+    engine = Engine(tmp_path / "before-restart")
+    original = runtime_for(engine, tmp_path)
+    try:
+        first = start(original)
+        run_id = first["run"]["id"]
+        wait_status(original, run_id, "running")
+        session_id, message_id, _ = engine.submitted[0]
+        engine.request(session_id, "per_before_restart", "edit", ["before.txt"])
+        wait_status(original, run_id, "awaiting_confirmation")
+        original.reply_permission(run_id, actor="operator", request_id="per_before_restart", decision="auto")
+        engine.record(session_id, {"type": "assistant", "content": [{"type": "text", "text": "Partial reply"}]})
+        reopened = copy_engine_state(engine, tmp_path / "after-restart")
+    finally:
+        original.shutdown()
+    return reopened, run_id, first["conversation"]["id"], session_id, message_id
+
+
+def test_inactive_prior_turn_releases_workspace_and_keeps_history_without_replay(tmp_path, orphaned_turn):
+    engine, run_id, conversation_id, session_id, message_id = orphaned_turn
+    runtime = runtime_for(engine, tmp_path, workspace_id="replacement")
+    try:
+        follow = runtime.start(
+            task="New task", workspace_id="replacement", actor="operator", conversation_id=conversation_id,
+        )
+        next_id = follow["run"]["id"]
+        next_run = wait_status(runtime, next_id, "running")
+        assert next_run["conversation"]["id"] != conversation_id
+        assert not next_run["run"]["auto_confirm"]
+        assert not next_run["run"]["auto_scope"]
+        recovered = next(step for step in next_run["steps"] if step["kind"] == "engine_reconciled")
+        assert recovered["payload"] == {"previous_run_id": run_id, "new_conversation": True}
+        old = runtime.snapshot(run_id)
+        assert old["conversation"]["id"] == conversation_id
+        assert old["run"]["status"] == "cancelled"
+        assert old["run"]["execution_status"] == "unknown"
+        assert engine.log[session_id][0]["id"] == message_id
+        assert engine.log[session_id][-1]["content"][0]["text"] == "Partial reply"
+        assert engine.responses == []
+
+        [(fresh, submitted_id, text)] = engine.submitted
+        assert fresh != session_id
+        assert submitted_id != message_id
+        assert text.endswith("\n\nNew task")
+        engine.record(fresh, *final("New reply"))
+        assert wait_status(runtime, next_id, "succeeded")["run"]["final_message"] == "New reply"
+
+        repeated = runtime.start(
+            task="Use old conversation", workspace_id="replacement", actor="operator", conversation_id=conversation_id,
+        )
+        wait_status(runtime, repeated["run"]["id"], "running")
+        assert engine.submitted[-1][0] != session_id
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("unresolved", ["active", "inbox", "permission", "tool", "model", "other actor"])
+def test_unresolved_prior_turn_preserves_workspace_guard(tmp_path, orphaned_turn, unresolved):
+    engine, run_id, conversation_id, session_id, message_id = orphaned_turn
+    if unresolved == "active":
+        engine.active = {session_id: {"type": "busy"}}
+    elif unresolved == "inbox":
+        engine.inbox[session_id] = [{"id": "msg_queued"}]
+    elif unresolved == "permission":
+        engine.request(session_id, "per_waiting", "edit", ["later.txt"])
+    elif unresolved == "tool":
+        engine.record(session_id, shell("msg_tool", "tool_running", "running"))
+    elif unresolved == "model":
+        engine.profile_id = "another-route"
+
+    runtime = runtime_for(engine, tmp_path)
+    try:
+        actor = "other" if unresolved == "other actor" else "operator"
+        blocked = runtime.start(task="Next task", workspace_id="workspace", actor=actor)
+        finished = wait_status(runtime, blocked["run"]["id"], "failed")
+        diagnostic = finished["run"]["final_message"]
+        assert "unresolved" in diagnostic
+        assert bool(run_id in diagnostic) == (actor == "operator")
+        if unresolved == "model":
+            assert "previous model profile" in diagnostic
+        assert not engine.submitted
+        assert not engine.responses
+        with sqlite3.connect(engine.state_root / "lighthouse-sessions.sqlite3") as state:
+            assert state.execute("SELECT run_id, session, message FROM inflight").fetchone() == (
+                run_id, session_id, message_id,
+            )
+    finally:
+        runtime.shutdown()
+
+
+def test_verified_prior_idle_releases_workspace_for_another_actor(tmp_path, orphaned_turn):
+    engine, _, _, session_id, _ = orphaned_turn
+    engine.record(session_id, *final("Prior reply"))
+    runtime = runtime_for(engine, tmp_path)
+    try:
+        follow = runtime.start(task="Next task", workspace_id="workspace", actor="other")
+        wait_status(runtime, follow["run"]["id"], "running")
+        [(new_session, _, _)] = engine.submitted
+        assert new_session != session_id
+    finally:
+        runtime.shutdown()
+
+
+def test_restart_releases_guard_written_before_a_first_submission(tmp_path, monkeypatch):
+    engine = Engine(tmp_path / "before-restart")
+    original = runtime_for(engine, tmp_path)
+    entered = Event()
+    release = Event()
+
+    def unsubmitted_prompt(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        raise RuntimeError("fixture stopped before sending to the engine")
+
+    monkeypatch.setattr(engine, "prompt", unsubmitted_prompt)
+    try:
+        old = start(original)
+        assert entered.wait(2)
+        reopened = copy_engine_state(engine, tmp_path / "after-restart")
+    finally:
+        release.set()
+        original.shutdown()
+    runtime = runtime_for(reopened, tmp_path)
+    try:
+        follow = start(runtime, conversation_id=old["conversation"]["id"])
+        wait_status(runtime, follow["run"]["id"], "running")
+        prior = runtime.snapshot(old["run"]["id"])["run"]
+        assert prior["status"] == "cancelled"
+        assert prior["execution_status"] == "not_started"
+        assert len(reopened.submitted) == 1
+    finally:
+        runtime.shutdown()
+
+
+def test_inactive_prior_turn_in_current_runtime_stays_guarded(tmp_path, monkeypatch):
+    engine = Engine(tmp_path / "state")
+    monkeypatch.setattr(engine, "abort", lambda _: False)
+    runtime = runtime_for(engine, tmp_path)
+    runtime.timeout = 0.05
+    try:
+        old = start(runtime)
+        old_id = old["run"]["id"]
+        wait_status(runtime, old_id, "failed")
+        blocked = start(runtime, conversation_id=old["conversation"]["id"])
+        failure = wait_status(runtime, blocked["run"]["id"], "failed")["run"]["final_message"]
+        assert f"/interrupt {old_id}" in failure
+        assert len(engine.submitted) == 1
+    finally:
+        runtime.shutdown()

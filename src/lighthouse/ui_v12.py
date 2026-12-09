@@ -218,6 +218,16 @@ class ObservatoryTerminal(SwissTerminal):
         seen: set[tuple[Any, ...]] | None = None,
     ) -> set[tuple[Any, ...]]:
         seen = set() if seen is None else set(seen)
+        for step in snapshot.get("steps") or []:
+            if not isinstance(step, dict) or step.get("kind") != "engine_reconciled":
+                continue
+            recovery = step.get("payload") or {}
+            key = ("engine_reconciled", recovery.get("previous_run_id"))
+            if recovery.get("new_conversation") and key not in seen:
+                seen.add(key)
+                self.notice(
+                    "Conversation recovered", "Previous run interrupted. Starting a new conversation.", tone="amber",
+                )
         if snapshot.get("engine") == "opencode" and self.observe_mode != "off":
             for tool in snapshot.get("engine_tools") or []:
                 status = str(tool.get("status") or "")
