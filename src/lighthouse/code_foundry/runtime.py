@@ -5,7 +5,8 @@ import hashlib
 import inspect
 import re
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
+from uuid import uuid4
 
 from ..kernel import OperationKernel
 from ..models import KernelMode, OperationRequest, OperationStatus
@@ -86,6 +87,8 @@ class KernelCodeActionExecutor:
         registry: CodeActionRegistry | None = None,
         mode: KernelMode = KernelMode.AUTO,
         auto_confirm: bool = False,
+        run_id: str | None = None,
+        approval_check: Callable[[dict[str, Any]], bool] | None = None,
     ):
         self.kernel = kernel
         self.workspace_id = workspace_id
@@ -93,6 +96,14 @@ class KernelCodeActionExecutor:
         self.registry = registry or CodeActionRegistry()
         self.mode = mode
         self.auto_confirm = auto_confirm
+        self.run_id = run_id
+        self.approval_check = approval_check
+        self._namespace = run_id or str(uuid4())
+
+    def _operation_key(self, action_id: str) -> str:
+        if self.run_id:
+            return f"agent:{self.run_id}:code-foundry:{action_id}"
+        return f"code-foundry:{self._namespace}:{action_id}"
 
     async def execute(self, action: CodeAction) -> CodeObservation:
         return await asyncio.to_thread(self._execute_sync, action)
@@ -125,13 +136,13 @@ class KernelCodeActionExecutor:
                 workspace_id=self.workspace_id,
                 actor=self.actor,
                 mode=self.mode,
-                idempotency_key=f"code-foundry:{action.id}",
+                idempotency_key=self._operation_key(action.id),
             )
         )
         operation = snapshot["operation"]
         if (
-            self.auto_confirm
-            and operation["status"] == OperationStatus.AWAITING_CONFIRMATION.value
+            operation["status"] == OperationStatus.AWAITING_CONFIRMATION.value
+            and (self.approval_check(snapshot) if self.approval_check is not None else self.auto_confirm)
         ):
             snapshot = self.kernel.confirm(operation["id"], actor=self.actor)
             operation = snapshot["operation"]
@@ -172,7 +183,7 @@ class KernelCodeActionExecutor:
                 workspace_id=self.workspace_id,
                 actor=self.actor,
                 mode=self.mode,
-                idempotency_key=f"code-foundry:{action.id}:review-diff",
+                idempotency_key=self._operation_key(f"{action.id}:review-diff"),
             )
         )
         operation = snapshot["operation"]

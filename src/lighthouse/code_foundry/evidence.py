@@ -53,12 +53,14 @@ class EvidenceLedger:
             raise ValueError("code observation kind must match its action kind")
 
         self._actions[action.id] = action
-        if action.kind is CodeActionKind.PATCH and observation.ok:
+        if action.kind is CodeActionKind.PATCH and action.arguments.get("check") is not True and observation.ok:
             self._workspace_generation += 1
             self._changed_paths.update(_changed_paths(observation.payload))
         self._observations.append((self._workspace_generation, observation))
 
         evidence_kind = _EVIDENCE_BY_ACTION.get(action.kind)
+        if action.kind is CodeActionKind.PATCH and action.arguments.get("check") is True:
+            return None
         if evidence_kind is None or not observation.ok:
             return None
         if self._workspace_generation < 1:
@@ -74,6 +76,16 @@ class EvidenceLedger:
         )
         self._evidence.append(evidence)
         return evidence
+
+    def latest_patch_failure(self) -> CodeObservation | None:
+        for _, observation in reversed(self._observations):
+            action = self._actions[observation.action_id]
+            if action.kind is CodeActionKind.PATCH and action.arguments.get("check") is not True:
+                return None if observation.ok else observation
+        return None
+
+    def has_successful_observation(self) -> bool:
+        return any(observation.ok for _, observation in self._observations)
 
     def current_evidence(self, kind: CodeEvidenceKind) -> tuple[CodeEvidence, ...]:
         return tuple(

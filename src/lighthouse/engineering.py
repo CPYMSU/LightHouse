@@ -242,9 +242,10 @@ class AdaptiveEngineeringMixin:
             actor=run.actor,
             registry=registry,
             mode=run.mode,
-            # CodeFoundry owns an evidence-gated, production coding loop. The
-            # user selected autonomous production execution for this program.
-            auto_confirm=True,
+            run_id=run.id,
+            approval_check=lambda snapshot: self._auto_scope_for_operation(
+                self.repository.get_agent_run(run.id), snapshot
+            ) is not None,
         )
         if route == "shadow":
             executor = _ReadOnlyShadowExecutor(executor)
@@ -260,6 +261,13 @@ class AdaptiveEngineeringMixin:
             max_turns=max_turns,
             event_sink=AgentStoreCodeRunSink(self.repository, run.id),
         )
+        previous = tuple(
+            step for step in self.repository.list_agent_steps(run.id)
+            if step.get("kind") in {
+                "code_foundry.turn_started", "code_foundry.action_requested",
+                "code_foundry.observation_recorded", "code_foundry.verification_blocked",
+            }
+        )
         self.repository.append_agent_step(
             run.id,
             "code_foundry.route_started",
@@ -270,10 +278,20 @@ class AdaptiveEngineeringMixin:
                 "brief": brief.public_dict(),
             },
         )
-        return _run_async_safely(loop.run(brief))
+        return _run_async_safely(loop.run(brief, prior_events=previous))
 
     def _project_code_foundry_result(self, run, outcome: CodeRunOutcome) -> dict[str, Any]:
         result = outcome.result
+        if result.status is CodeResultStatus.AWAITING_CONFIRMATION:
+            pending = self.kernel.snapshot(result.pending_operation_id)
+            status = (AgentRunStatus.RUNNING if pending["operation"]["status"] == "running"
+                      else AgentRunStatus.AWAITING_CONFIRMATION)
+            self.repository.update_agent_run(
+                run.id, status=status, current_step=outcome.turns,
+                pending_operation_id=result.pending_operation_id,
+                response_status="pending", goal_status="in_progress",
+            )
+            return self._engineering_sync(run.id, self.snapshot(run.id))
         statuses = {
             CodeResultStatus.VERIFIED: (AgentRunStatus.SUCCEEDED, "code_foundry_verified", "completed", None),
             CodeResultStatus.NEEDS_INPUT: (AgentRunStatus.WAITING_INPUT, "code_foundry_needs_input", "waiting_input", None),
@@ -303,7 +321,7 @@ class AdaptiveEngineeringMixin:
         self.repository.update_agent_run(
             run.id,
             status=status,
-            current_step=min(self.hard_step_limit, int(run.current_step) + outcome.turns),
+            current_step=min(self.hard_step_limit, outcome.turns),
             final_message=result.summary,
             pending_operation_id=None,
             execution_status="succeeded" if result.status is CodeResultStatus.VERIFIED else "not_verified",
@@ -407,21 +425,7 @@ class AdaptiveEngineeringMixin:
 
     @staticmethod
     def _auto_scope_allows(run, operation: dict[str, Any]) -> bool:
-        if not run.auto_confirm or not isinstance(run.auto_scope, dict):
-            return False
-        scope = run.auto_scope
-        value = operation.get("operation") or {}
-        if not scope.get("run_wide"):
-            return AgentRuntime._auto_scope_allows(run, operation)
-        target_ids = set(scope.get("target_ids") or [])
-        allowed_capabilities = set(scope.get("allowed_capabilities") or [])
-        allowed_kernels = set(scope.get("allowed_kernels") or [])
-        return (
-            value.get("workspace_id") == scope.get("workspace_id")
-            and value.get("target_id") in target_ids
-            and ("*" in allowed_capabilities or value.get("capability") in allowed_capabilities)
-            and (not allowed_kernels or value.get("kernel") in allowed_kernels)
-        )
+        return AgentRuntime._auto_scope_allows(run, operation)
 
     def _dispatch_tool(self, run, decision, step_number: int):
         operation = super()._dispatch_tool(run, decision, step_number)
@@ -430,10 +434,10 @@ class AdaptiveEngineeringMixin:
         value = operation.get("operation") or {}
         if value.get("status") != OperationStatus.AWAITING_CONFIRMATION.value:
             return operation
-        if not self._auto_scope_allows(run, operation):
+        if self._auto_scope_for_operation(run, operation) is None:
             return operation
         capability = self.kernel.registry.get(str(value.get("capability") or ""))
-        if capability.confirmation not in {ConfirmationMode.EXPLICIT, ConfirmationMode.PASSKEY}:
+        if capability.confirmation != ConfirmationMode.EXPLICIT:
             return operation
         self.repository.append_agent_step(
             run.id,
@@ -457,8 +461,11 @@ class AdaptiveEngineeringMixin:
 
         route = self._code_foundry_route(run)
         if route == "on":
-            outcome = self._execute_code_foundry(run, route=route)
-            return self._project_code_foundry_result(run, outcome)
+            if run.pending_operation_id:
+                pending = self.kernel.snapshot(run.pending_operation_id)
+                if pending["operation"]["status"] in {"awaiting_confirmation", "running"}:
+                    return self._engineering_sync(run_id, self.snapshot(run_id))
+            return self._project_code_foundry_result(run, self._execute_code_foundry(run, route=route))
         if route == "shadow" and not any(
             step.get("kind") == "code_foundry.shadow_completed"
             for step in self.repository.list_agent_steps(run_id)
@@ -484,7 +491,7 @@ class AdaptiveEngineeringMixin:
             pending = self.kernel.snapshot(run.pending_operation_id)
             status = OperationStatus(pending["operation"]["status"])
             if status == OperationStatus.AWAITING_CONFIRMATION:
-                if self._auto_scope_allows(run, pending):
+                if self._auto_scope_for_operation(run, pending) is not None:
                     pending = self.kernel.confirm(run.pending_operation_id, actor=run.actor)
                     status = OperationStatus(pending["operation"]["status"])
                 else:

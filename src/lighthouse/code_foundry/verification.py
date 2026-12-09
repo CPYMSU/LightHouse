@@ -33,7 +33,20 @@ class VerificationGate:
     """Computes completion from evidence rather than a model's final claim."""
 
     def evaluate(self, ledger: EvidenceLedger, *, summary: str = "") -> VerificationDecision:
+        if ledger.latest_patch_failure() is not None:
+            return VerificationDecision(
+                result=CodeResult(status=CodeResultStatus.FAILED,
+                    summary="The latest patch did not succeed.",
+                    changed_paths=ledger.changed_paths, evidence_ids=ledger.current_evidence_ids(),
+                    blockers=("latest patch action failed",)),
+                required_evidence=_REQUIRED_EVIDENCE,
+            )
         if not ledger.has_successful_patch:
+            if not ledger.has_successful_observation():
+                return VerificationDecision(
+                    result=CodeResult(status=CodeResultStatus.UNVERIFIED, summary="No successful operation evidence.", blockers=("no successful observation",)),
+                    required_evidence=(),
+                )
             return VerificationDecision(
                 result=CodeResult(
                     status=CodeResultStatus.VERIFIED,

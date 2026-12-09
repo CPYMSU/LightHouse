@@ -33,6 +33,7 @@ from .executors import (
 from .extra_capabilities import SYSTEM_TYPED_CAPABILITIES
 from .intensity_provider import IntensityAwareAgentBusProvider
 from .kernel import OperationKernel
+from .runtime import RuntimeServices
 from .massive_build import PostgresMassiveBuildStore
 from .massive_build_capabilities import MASSIVE_BUILD_CAPABILITIES
 from .mega_brain import MegaProjectLightHouseBrain
@@ -501,15 +502,11 @@ def build_kernel(settings: Settings, *, migrate: bool = True) -> OperationKernel
         data_catalog=catalog,
         run_policy_resolver=warehouse_federation.policy_for_local_run,
     )
-    kernel.memory = memory
-    kernel.agent_bus = agent_bus
-    kernel.context_compiler = context_compiler
-    kernel.neuron_runtime = neuron_runtime
-    kernel.tool_registry = tool_registry
-    kernel.mega_projects = project_store
-    kernel.massive_build = massive_build
-    kernel.usage_store = usage_store
-    kernel.warehouse_federation = warehouse_federation
+    RuntimeServices(
+        memory=memory, agent_bus=agent_bus, context_compiler=context_compiler,
+        neuron_runtime=neuron_runtime, tool_registry=tool_registry, mega_projects=project_store,
+        massive_build=massive_build, usage_store=usage_store, warehouse_federation=warehouse_federation,
+    ).bind(kernel)
     return kernel
 
 
@@ -583,9 +580,11 @@ def build_brain(settings: Settings, kernel: OperationKernel) -> AgentRuntime:
         agent_bus=agent_bus,
         context_compiler=context_compiler,
     )
-    brain.usage_store = usage_store
-    brain.mega_projects = project_store
-    brain.massive_build = massive_build
+    RuntimeServices(
+        memory=memory, agent_bus=agent_bus, context_compiler=context_compiler,
+        neuron_runtime=neuron_runtime, tool_registry=tool_registry, mega_projects=project_store,
+        massive_build=massive_build, usage_store=usage_store, warehouse_federation=warehouse_federation,
+    ).bind(brain)
     brain.code_foundry_mode = settings.code_foundry_mode
     brain.code_engine_mode = settings.code_engine_mode
     brain.codex_binary = settings.codex_binary

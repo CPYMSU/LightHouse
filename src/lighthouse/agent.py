@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from .kernel import OperationKernel
+from .authority import live_target_allows, run_scope_allows
 from .models import (
     AgentRunStatus,
     ConfirmationMode,
@@ -479,19 +480,11 @@ class AgentRuntime:
             return None
 
     def _auto_scope_for_operation(self, run, operation: dict[str, Any]) -> dict[str, Any] | None:
-        return run.auto_scope if self._auto_scope_allows(run, operation) else None
+        return run.auto_scope if live_target_allows(self.kernel, run, operation) else None
 
     @staticmethod
     def _auto_scope_allows(run, operation: dict[str, Any]) -> bool:
-        if not run.auto_confirm or not isinstance(run.auto_scope, dict):
-            return False
-        value = operation.get("operation") or {}
-        allowed = set(run.auto_scope.get("allowed_capabilities") or [])
-        return (
-            value.get("capability") in allowed
-            and value.get("target_id") == run.auto_scope.get("target_id")
-            and value.get("workspace_id") == run.auto_scope.get("workspace_id")
-        )
+        return run_scope_allows(run, operation)
 
     def _ensure_project_context(self, run_id: str) -> None:
         steps = self.repository.list_agent_steps(run_id)

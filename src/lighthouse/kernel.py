@@ -84,6 +84,8 @@ class OperationKernel:
             KernelMode.SYSTEM: TargetKind.SYSTEM,
             KernelMode.DESKTOP: TargetKind.DESKTOP,
         }[capability.kernel]
+        if not target.active:
+            raise PermissionError("operation target is inactive")
         if target.kind != expected_kind:
             raise ValueError("workspace target kind does not match capability kernel")
         envelope = request.envelope(target_id=target.id, capability=capability)
@@ -174,10 +176,13 @@ class OperationKernel:
 
     def snapshot(self, operation_id: str) -> dict[str, Any]:
         operation = self.repository.get_operation(operation_id)
+        receipt = self.repository.get_receipt(operation_id)
         return {
             "operation": operation.public_dict(),
             "events": self.repository.list_events(operation_id),
-            "receipt": self.repository.get_receipt(operation_id),
+            "receipt": receipt,
+            # No automatic retry of external effects whose outcome is unknown.
+            "outcome_uncertain": operation.status == OperationStatus.RUNNING and receipt is None,
         }
 
     def _execute(self, operation_id: str, *, expected: OperationStatus) -> dict[str, Any]:
@@ -196,29 +201,20 @@ class OperationKernel:
         capability = self.registry.get(claimed.capability)
         target = self.repository.get_target(claimed.target_id)
         executor = self.executors.get(capability.executor)
-        if executor is None:
-            raise RuntimeError(f"executor is not configured: {capability.executor}")
+        # Separate execution exceptions from persistence failures. A database
+        # failure must not overwrite a successful physical effect with a false receipt.
         try:
+            if executor is None:
+                raise RuntimeError(f"executor is not configured: {capability.executor}")
+            if not target.active:
+                raise PermissionError("operation target is inactive")
+            self._run_policy(source_run_id=claimed.envelope.get("source_run_id"), capability=capability)
             execution_arguments = dict(claimed.envelope.get("arguments") or {})
             execution_arguments["__workspace_id"] = claimed.workspace_id
             execution_arguments["__operation_id"] = claimed.id
             execution: ExecutionResult = executor.execute(capability, target, execution_arguments)
-            payload = json_safe(execution.result)
-            receipt = self.repository.save_receipt(operation_id, ok=execution.ok, result=payload)
-            status = OperationStatus.SUCCEEDED if execution.ok else OperationStatus.FAILED
-            self.repository.set_operation_status(operation_id, status)
-            self.repository.append_event(
-                operation_id,
-                "execution_succeeded" if execution.ok else "execution_failed",
-                {"result_hash": receipt["result_hash"], "exit_code": execution.exit_code},
-            )
+            ok, payload, exit_code = execution.ok, json_safe(execution.result), execution.exit_code
         except Exception as exc:
-            payload = {"error": str(exc), "error_type": type(exc).__name__}
-            receipt = self.repository.save_receipt(operation_id, ok=False, result=payload)
-            self.repository.set_operation_status(operation_id, OperationStatus.FAILED)
-            self.repository.append_event(
-                operation_id,
-                "execution_failed",
-                {"result_hash": receipt["result_hash"], **payload},
-            )
+            ok, payload, exit_code = False, {"error": str(exc), "error_type": type(exc).__name__}, None
+        self.repository.finalize_operation(operation_id, ok=ok, result=payload, exit_code=exit_code)
         return self.snapshot(operation_id)

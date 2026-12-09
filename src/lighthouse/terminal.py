@@ -58,6 +58,7 @@ class TerminalWindow(dict[str, Any]):
         super().__init__(settings)
         for key in (*_WORKSPACE_FIELDS, "conversation_id", "last_run_id", "memory_scanned_workspace"):
             self.pop(key, None)
+        self["new_conversation_pending"] = True
         self.saved_preferences = {key: settings.get(key) for key in _WINDOW_PREFERENCES}
 
 

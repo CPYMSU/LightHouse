@@ -58,6 +58,9 @@ class Repository:
     def get_receipt(self, operation_id: str) -> dict[str, Any] | None:
         raise NotImplementedError
 
+    def finalize_operation(self, operation_id: str, *, ok: bool, result: dict[str, Any], exit_code: int | None = None) -> None:
+        raise NotImplementedError
+
 
 class InMemoryRepository(Repository):
     def __init__(self):
@@ -192,10 +195,23 @@ class InMemoryRepository(Repository):
             self.get_operation(operation_id)
             receipt = {"operation_id": operation_id, "ok": bool(ok), "result": result, "result_hash": digest_json(result), "created_at": utc_now().isoformat()}
             existing = self.receipts.get(operation_id)
-            if existing and existing["result_hash"] != receipt["result_hash"]:
+            if existing and (existing["result_hash"] != receipt["result_hash"] or existing["ok"] != receipt["ok"]):
                 raise ValueError("operation receipt is immutable")
             self.receipts[operation_id] = existing or receipt
             return self.receipts[operation_id]
+
+    def finalize_operation(self, operation_id: str, *, ok: bool, result: dict[str, Any], exit_code: int | None = None) -> None:
+        with self._lock:
+            current = self.get_operation(operation_id)
+            existing = self.receipts.get(operation_id)
+            if current.status != OperationStatus.RUNNING:
+                if existing and existing["ok"] == ok and existing["result_hash"] == digest_json(result):
+                    return
+                raise ValueError("only a claimed operation may be finalized")
+            receipt = self.save_receipt(operation_id, ok=ok, result=result)
+            self.set_operation_status(operation_id, OperationStatus.SUCCEEDED if ok else OperationStatus.FAILED)
+            self.append_event(operation_id, "execution_succeeded" if ok else "execution_failed",
+                              {"result_hash": receipt["result_hash"], "exit_code": exit_code})
 
     def get_receipt(self, operation_id: str) -> dict[str, Any] | None:
         self.get_operation(operation_id)
@@ -345,12 +361,39 @@ class PostgresRepository:
         with self._connect() as connection:
             existing = connection.execute("SELECT * FROM lh_operation_receipts WHERE operation_id=%s", (operation_id,)).fetchone()
             if existing:
-                if existing["result_hash"] != result_hash:
+                if existing["result_hash"] != result_hash or existing["ok"] != bool(ok):
                     raise ValueError("operation receipt is immutable")
                 row = existing
             else:
                 row = connection.execute("INSERT INTO lh_operation_receipts(operation_id,ok,result,result_hash) VALUES (%s,%s,%s::jsonb,%s) RETURNING *", (operation_id, ok, json.dumps(result), result_hash)).fetchone()
         return {"operation_id": str(row["operation_id"]), "ok": row["ok"], "result": row["result"], "result_hash": row["result_hash"], "created_at": row["created_at"].isoformat()}
+
+    def finalize_operation(self, operation_id: str, *, ok: bool, result: dict[str, Any], exit_code: int | None = None) -> None:
+        # One transaction: no durable receipt without its terminal status/event.
+        result_hash = digest_json(result)
+        with self._connect() as connection:
+            op = connection.execute("SELECT status FROM lh_operations WHERE id=%s FOR UPDATE", (operation_id,)).fetchone()
+            if not op:
+                raise KeyError("operation not found")
+            existing = connection.execute("SELECT * FROM lh_operation_receipts WHERE operation_id=%s", (operation_id,)).fetchone()
+            if existing and (existing["result_hash"] != result_hash or existing["ok"] != bool(ok)):
+                raise ValueError("operation receipt is immutable")
+            if op["status"] != OperationStatus.RUNNING.value:
+                if existing:
+                    return
+                raise ValueError("only a claimed operation may be finalized")
+            if not existing:
+                connection.execute(
+                    "INSERT INTO lh_operation_receipts(operation_id,ok,result,result_hash) VALUES (%s,%s,%s::jsonb,%s)",
+                    (operation_id, ok, json.dumps(result), result_hash),
+                )
+            status = OperationStatus.SUCCEEDED if ok else OperationStatus.FAILED
+            connection.execute("UPDATE lh_operations SET status=%s,updated_at=now() WHERE id=%s", (status.value, operation_id))
+            connection.execute(
+                "INSERT INTO lh_operation_events(operation_id,event_type,payload) VALUES (%s,%s,%s::jsonb)",
+                (operation_id, "execution_succeeded" if ok else "execution_failed",
+                 json.dumps({"result_hash": result_hash, "exit_code": exit_code})),
+            )
 
     def get_receipt(self, operation_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:

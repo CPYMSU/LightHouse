@@ -12,7 +12,7 @@ from . import __version__
 from .agent import AgentRuntime
 from .bootstrap import BasicAgentRuntime, build_agent_runtime, build_kernel, migration_sql
 from .config import Settings
-from .deferred_runs import DeferredRunScheduler
+from .runtime import RuntimeCoordinator
 from .kernel import OperationKernel
 from .models import KernelMode, OperationRequest, TargetKind
 from .provider import AgentProtocolError, ModelNotConfiguredError
@@ -105,7 +105,8 @@ def create_app(
     agent_bus = getattr(agent_runtime, "agent_bus", None)
     context_compiler = getattr(agent_runtime, "context_compiler", None)
     app = FastAPI(title="LightHouse OS", version=__version__)
-    run_scheduler = DeferredRunScheduler(agent_runtime) if memory is not None else None
+    coordinator = RuntimeCoordinator(agent_runtime, conversations=isinstance(agent_runtime, BasicAgentRuntime))
+    app.state.runtime_coordinator = coordinator
 
     def require_operator(authorization: str | None = Header(default=None)) -> None:
         expected = "Bearer " + settings.api_key
@@ -306,23 +307,7 @@ def create_app(
 
     @app.post("/v1/agent/runs", dependencies=[Depends(require_operator)])
     def start_agent(payload: AgentRunCreate) -> dict[str, Any]:
-        if run_scheduler is None:
-            conversation = (
-                {"conversation_id": payload.conversation_id, "new_conversation": payload.new_conversation}
-                if isinstance(agent_runtime, BasicAgentRuntime) or getattr(agent_runtime, "supports_conversations", False)
-                else {}
-            )
-            return agent_runtime.start(
-                task=payload.task,
-                workspace_id=payload.workspace_id,
-                actor=payload.actor,
-                mode=payload.mode,
-                max_steps=payload.max_steps,
-                auto_confirm=payload.auto_confirm,
-                work_intensity=payload.work_intensity,
-                **conversation,
-            )
-        return run_scheduler.start(
+        return coordinator.start(
             task=payload.task,
             workspace_id=payload.workspace_id,
             actor=payload.actor,
@@ -336,36 +321,21 @@ def create_app(
 
     @app.get("/v1/agent/runs/{run_id}", dependencies=[Depends(require_operator)])
     def get_agent_run(run_id: str) -> dict[str, Any]:
-        value = agent_runtime.snapshot(run_id)
-        if run_scheduler is not None:
-            value["brain_active"] = run_scheduler.is_active(run_id)
-        return value
+        return coordinator.snapshot(run_id)
 
     @app.post(
         "/v1/agent/runs/{run_id}/advance",
         dependencies=[Depends(require_operator)],
     )
     def advance_agent(run_id: str) -> dict[str, Any]:
-        if run_scheduler is None:
-            return agent_runtime.advance(run_id)
-        return run_scheduler.advance(run_id)
+        return coordinator.advance(run_id)
 
     @app.post(
         "/v1/agent/runs/{run_id}/input",
         dependencies=[Depends(require_operator)],
     )
     def agent_input(run_id: str, payload: AgentInput) -> dict[str, Any]:
-        if run_scheduler is None:
-            return agent_runtime.provide_input(
-                run_id,
-                actor=payload.actor,
-                message=payload.message,
-            )
-        return run_scheduler.provide_input(
-            run_id,
-            actor=payload.actor,
-            message=payload.message,
-        )
+        return coordinator.provide_input(run_id, actor=payload.actor, message=payload.message)
 
     @app.get(
         "/v1/agent/runs/{run_id}/events.ndjson",

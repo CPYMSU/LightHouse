@@ -38,6 +38,7 @@ class CodeEvidenceKind(StrEnum):
 
 
 class CodeResultStatus(StrEnum):
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
     VERIFIED = "verified"
     NEEDS_INPUT = "needs_input"
     FAILED = "failed"
@@ -116,6 +117,7 @@ class CodeResult:
     changed_paths: tuple[str, ...] = ()
     evidence_ids: tuple[str, ...] = ()
     blockers: tuple[str, ...] = ()
+    pending_operation_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "changed_paths", tuple(self.changed_paths))
