@@ -143,7 +143,7 @@ def test_agent_pauses_for_confirmation_and_resumes():
 
 
 def test_auto_is_granted_at_first_permission_and_reused_for_compatible_operation():
-    agent, kernel, _repository, workspace, executor, _provider = runtime(
+    agent, _kernel, _repository, workspace, executor, _provider = runtime(
         [
             AgentDecision(
                 kind="tool",
@@ -167,14 +167,13 @@ def test_auto_is_granted_at_first_permission_and_reused_for_compatible_operation
         auto_confirm=False,
     )
     assert pending["run"]["status"] == AgentRunStatus.AWAITING_CONFIRMATION.value
-    scoped = agent.authorize_auto(pending["run"]["id"], actor="adsin")
-    assert scoped["run"]["auto_confirm"] is True
-    assert scoped["run"]["auto_scope"]["allowed_capabilities"] == ["system.test.run.v1"]
-    kernel.confirm(pending["run"]["pending_operation_id"], actor="adsin")
-    done = agent.advance(pending["run"]["id"])
+    done = agent.authorize_auto(pending["run"]["id"], actor="adsin")
     assert done["run"]["status"] == AgentRunStatus.SUCCEEDED.value
     assert [name for name, _args in executor.calls].count("system.test.run.v1") == 2
-    assert any(step["kind"] == "auto_confirmation" for step in done["steps"])
+    confirmations = [step["payload"] for step in done["steps"] if step["kind"] == "auto_confirmation"]
+    assert len(confirmations) == 2
+    assert confirmations[0]["operation_id"] == pending["run"]["pending_operation_id"]
+    assert confirmations[0]["scope"]["allowed_capabilities"] == ["system.test.run.v1"]
 
 
 def test_provider_failure_after_successful_receipt_becomes_warning_not_failure():

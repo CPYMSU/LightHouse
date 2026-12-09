@@ -345,14 +345,16 @@ class WindowsSystemExecutor:
         cwd = self._cwd(target, arguments)
         max_files = max(1, min(int(arguments.get("max_files") or 1000), 5000))
         max_instruction_bytes = max(1024, min(int(arguments.get("max_instruction_bytes") or 65536), 262144))
-        file_command = (
-            "git rev-parse --is-inside-work-tree *> $null; "
-            f"if($LASTEXITCODE -eq 0){{git ls-files -co --exclude-standard | Select-Object -First {max_files}}}else{{"
-            "$base=(Get-Location).Path; Get-ChildItem -File -Recurse -Force -ErrorAction SilentlyContinue | "
-            "Where-Object { $_.FullName -notmatch '[\\/]\\.git[\\/]' } | "
-            "ForEach-Object { $_.FullName.Substring($base.Length).TrimStart('\\','/').Replace('\\','/') } | "
-            f"Select-Object -First {max_files}}}; $global:LASTEXITCODE=0"
-        )
+        git_probe = self._run(target, "git rev-parse --is-inside-work-tree", cwd=cwd)
+        in_git = git_probe.ok and str(git_probe.result.get("stdout") or "").strip() == "true"
+        if in_git:
+            file_command = f"git ls-files -co --exclude-standard | Select-Object -First {max_files}"
+        else:
+            file_command = (
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                "Get-ChildItem -File -ErrorAction SilentlyContinue | "
+                f"Select-Object -First {max_files} -ExpandProperty Name"
+            )
         file_result = self._run(target, file_command, cwd=cwd)
         if not file_result.ok:
             return file_result
@@ -381,7 +383,10 @@ class WindowsSystemExecutor:
             })
             remaining -= min(size, remaining)
 
-        status = self._run(target, "git status --short --branch", cwd=cwd)
+        git_status: dict[str, Any] = {"is_repository": False}
+        if in_git:
+            status = self._run(target, "git status --short --branch", cwd=cwd)
+            git_status = status.result if status.ok else {"error": status.result}
         return ExecutionResult(
             ok=True,
             result={
@@ -391,7 +396,7 @@ class WindowsSystemExecutor:
                 "files": files,
                 "file_count": len(files),
                 "instructions": instructions,
-                "git_status": status.result if status.ok else {"error": status.result},
+                "git_status": git_status,
             },
             exit_code=0,
         )

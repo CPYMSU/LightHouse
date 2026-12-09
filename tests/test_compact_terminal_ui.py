@@ -94,14 +94,15 @@ def test_compact_confirmation_preserves_frozen_operations_and_consent_choices(mo
     )
     offered = []
 
-    def choose(_prompt, *, choices, default, console):
+    def choose(_prompt, *, choices, default, show_choices, console):
         offered.append((choices, default))
-        return "deny"
+        assert show_choices is False
+        return default
 
     monkeypatch.setattr(Prompt, "ask", choose)
-    assert ui.permission_choice() == "deny"
+    assert ui.permission_choice() == "auto"
     assert ui.permission_choice(auto_available=False) == "deny"
-    assert offered == [(["once", "auto", "deny"], "once"), (["once", "deny"], "once")]
+    assert offered == [(["1", "2", "3"], "1"), (["1", "2"], "2")]
     text = output.getvalue()
     for value in ("op-9", "system.file.patch.v1", "target-1", "C:/project/main.py", "example"):
         assert value in text

@@ -10,7 +10,7 @@ from typing import Any
 
 from .codex_engine.models import normalize_engine_mode
 from .instances import base_config_path
-from .secrets import control_api_key, model_api_key
+from .secrets import control_api_key, keychain_get, model_api_key, model_key_service
 
 
 _CODE_FOUNDRY_MODES = frozenset({"off", "shadow", "on"})
@@ -108,7 +108,21 @@ class Settings:
         api_key = control_api_key()
         if len(api_key) < 16:
             raise RuntimeError("LightHouse control credential is missing; run the platform installer or set LIGHTHOUSE_API_KEY")
-        json_mode_value = os.environ.get("LIGHTHOUSE_MODEL_JSON_MODE") or local.get("model_json_mode") or "1"
+        model_base_url = str(local.get("model_base_url") or "").strip()
+        model = str(local.get("model") or "").strip()
+        json_mode_value = local.get("model_json_mode")
+        if local.get("model_key_source") == "saved":
+            try:
+                key_service = model_key_service(model_base_url)
+            except ValueError:
+                model_key = ""
+            else:
+                model_key = keychain_get(key_service) or ""
+        else:
+            model_base_url = os.environ.get("LIGHTHOUSE_MODEL_BASE_URL", "").strip() or model_base_url
+            model = os.environ.get("LIGHTHOUSE_MODEL", "").strip() or model
+            json_mode_value = os.environ.get("LIGHTHOUSE_MODEL_JSON_MODE") or json_mode_value
+            model_key = model_api_key()
         code_foundry_mode = normalize_code_foundry_mode(
             os.environ.get("LIGHTHOUSE_CODE_FOUNDRY_MODE")
             or local.get("code_foundry_mode")
@@ -130,9 +144,9 @@ class Settings:
             port=int(os.environ.get("LIGHTHOUSE_PORT", str(local.get("port") or "8787"))),
             instance_id=instance_id or "default",
             instance_name=instance_name or instance_id or "default",
-            model_base_url=os.environ.get("LIGHTHOUSE_MODEL_BASE_URL", "").strip() or str(local.get("model_base_url") or "").strip(),
-            model_api_key=model_api_key(),
-            model=os.environ.get("LIGHTHOUSE_MODEL", "").strip() or str(local.get("model") or "").strip(),
+            model_base_url=model_base_url,
+            model_api_key=model_key,
+            model=model,
             model_timeout=int(os.environ.get("LIGHTHOUSE_MODEL_TIMEOUT", str(local.get("model_timeout") or "120"))),
             model_json_mode=_boolean(json_mode_value, default=True),
             model_max_state_chars=int(os.environ.get("LIGHTHOUSE_MODEL_MAX_STATE_CHARS", str(local.get("model_max_state_chars") or "120000"))),

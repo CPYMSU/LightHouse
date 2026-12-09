@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .agent import AgentRuntime
-from .bootstrap import build_agent_runtime, build_kernel, migration_sql
+from .bootstrap import BasicAgentRuntime, build_agent_runtime, build_kernel, migration_sql
 from .config import Settings
 from .deferred_runs import DeferredRunScheduler
 from .kernel import OperationKernel
@@ -299,6 +299,11 @@ def create_app(
     @app.post("/v1/agent/runs", dependencies=[Depends(require_operator)])
     def start_agent(payload: AgentRunCreate) -> dict[str, Any]:
         if run_scheduler is None:
+            conversation = (
+                {"conversation_id": payload.conversation_id, "new_conversation": payload.new_conversation}
+                if isinstance(agent_runtime, BasicAgentRuntime)
+                else {}
+            )
             return agent_runtime.start(
                 task=payload.task,
                 workspace_id=payload.workspace_id,
@@ -307,6 +312,7 @@ def create_app(
                 max_steps=payload.max_steps,
                 auto_confirm=payload.auto_confirm,
                 work_intensity=payload.work_intensity,
+                **conversation,
             )
         return run_scheduler.start(
             task=payload.task,

@@ -22,15 +22,20 @@ def installed_terminal(tmp_path, monkeypatch):
     }
     terminal.legacy.save_config(config_path, config)
     monkeypatch.setenv("LIGHTHOUSE_CONFIG", str(config_path))
-    for name in ("LIGHTHOUSE_URL", "LIGHTHOUSE_INSTANCE_ID", "LIGHTHOUSE_MODEL_API_KEY"):
+    for name in ("LIGHTHOUSE_URL", "LIGHTHOUSE_INSTANCE_ID", "LIGHTHOUSE_MODEL_API_KEY", "LIGHTHOUSE_MODEL_BASE_URL", "LIGHTHOUSE_MODEL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(terminal, "keychain_available", lambda: True)
+    monkeypatch.setattr(terminal, "control_api_key", lambda: "local-control-key")
     store = {terminal.MODEL_KEY_SERVICE: "old-key"}
     monkeypatch.setattr(terminal, "keychain_get", store.get)
     monkeypatch.setattr(terminal, "keychain_set", store.__setitem__)
     monkeypatch.setattr(terminal, "keychain_delete", lambda service: store.pop(service, None) is not None)
     notices = []
-    ui = SimpleNamespace(notice=lambda _, message, **kwargs: notices.append(message))
+    ui = SimpleNamespace(
+        notice=lambda _, message, **kwargs: notices.append(message),
+        console=SimpleNamespace(print=lambda text: notices.append(str(text))),
+        error=notices.append,
+    )
     return SimpleNamespace(config_path=config_path, config=config, store=store, ui=ui, notices=notices)
 
 
@@ -133,33 +138,142 @@ def test_login_uses_masked_key_input_and_keeps_config_if_canceled(installed_term
     mock = installed_terminal
     original_config = mock.config_path.read_bytes()
     monkeypatch.setattr(terminal, "control_api_key", lambda: "")
-    monkeypatch.setattr("builtins.input", lambda _: "")
+    picks = iter(("1", "1", "1"))
+    monkeypatch.setattr("builtins.input", lambda _: next(picks))
     prompts = []
     reloads = []
 
     def masked_prompt(label):
         prompts.append(label)
-        if label.startswith("LightHouse control key"):
-            return "new-control-key"
         return "" if cancel else "new-model-key"
 
     monkeypatch.setattr(terminal, "_masked_key", masked_prompt)
     monkeypatch.setattr(terminal, "_restart_background_service", lambda: reloads.append(True))
     assert terminal.login(ui=mock.ui) == 0
-    assert len(prompts) == 2
+    assert len(prompts) == 1
     assert all("shown as *" in label for label in prompts)
     if cancel:
         assert mock.store == {terminal.MODEL_KEY_SERVICE: "old-key"}
         assert mock.config_path.read_bytes() == original_config
         assert reloads == []
     else:
-        assert mock.store[terminal.CONTROL_KEY_SERVICE] == "new-control-key"
-        assert mock.store[terminal.MODEL_KEY_SERVICE] == "new-model-key"
+        profile = terminal.legacy.load_config(mock.config_path)
+        preset = terminal.MODEL_PROVIDERS[0]
+        assert profile["model_base_url"] == preset.base_url
+        assert profile["model"] == preset.models[0].model_id
+        assert profile["model_key_source"] == "saved"
+        assert profile["database_url"] == mock.config["database_url"]
+        assert len(mock.store[terminal.CONTROL_KEY_SERVICE]) == 64
+        assert mock.store[terminal.model_key_service(preset.base_url)] == "new-model-key"
+        assert mock.store[terminal.MODEL_KEY_SERVICE] == "old-key"
         assert reloads == [True]
 
 
-def test_interactive_model_key_reports_errors_and_leaves_prompt_open(monkeypatch):
-    lines = iter(["/model-key", "/exit"])
+def test_login_migrates_legacy_key_only_when_current_endpoint_matches(installed_terminal, monkeypatch):
+    mock = installed_terminal
+    pick_current_custom = str(len(terminal.MODEL_PROVIDERS) + 1)
+    picks = iter((pick_current_custom, "1", "1"))
+    monkeypatch.setattr("builtins.input", lambda _: next(picks))
+    monkeypatch.setattr(terminal, "_masked_key", lambda _: pytest.fail("existing key was not offered"))
+    monkeypatch.setattr(terminal, "_restart_background_service", lambda: None)
+
+    assert terminal.login(ui=mock.ui) == 0
+    assert mock.store[terminal.model_key_service(mock.config["model_base_url"])] == "old-key"
+    assert mock.store[terminal.MODEL_KEY_SERVICE] == "old-key"
+    assert terminal.legacy.load_config(mock.config_path)["model_key_source"] == "saved"
+
+
+def test_login_does_not_migrate_legacy_key_under_endpoint_override(installed_terminal, monkeypatch):
+    mock = installed_terminal
+    monkeypatch.setenv("LIGHTHOUSE_MODEL_BASE_URL", "https://other.example.invalid/v1")
+    pick_custom = str(len(terminal.MODEL_PROVIDERS) + 2)
+    picks = iter((pick_custom, mock.config["model_base_url"], "1", mock.config["model"], "1"))
+    monkeypatch.setattr("builtins.input", lambda _: next(picks))
+    monkeypatch.setattr(terminal, "_masked_key", lambda _: "new-key-for-selected-endpoint")
+    monkeypatch.setattr(terminal, "_restart_background_service", lambda: None)
+
+    assert terminal.login(ui=mock.ui) == 0
+    assert mock.store[terminal.model_key_service(mock.config["model_base_url"])] == "new-key-for-selected-endpoint"
+    assert mock.store[terminal.MODEL_KEY_SERVICE] == "old-key"
+
+
+def test_login_reuses_only_the_selected_endpoints_saved_key(installed_terminal, monkeypatch):
+    mock = installed_terminal
+    chosen, other = terminal.MODEL_PROVIDERS[:2]
+    service = terminal.model_key_service(chosen.base_url)
+    other_service = terminal.model_key_service(other.base_url)
+    mock.store.update({service: "matching-key", other_service: "other-key"})
+    picks = iter(("1", "1", "1"))
+    monkeypatch.setattr("builtins.input", lambda _: next(picks))
+    monkeypatch.setattr(terminal, "_masked_key", lambda _: pytest.fail("matching key was not offered"))
+    monkeypatch.setattr(terminal, "_restart_background_service", lambda: None)
+
+    assert terminal.login(ui=mock.ui) == 0
+    assert mock.store[service] == "matching-key"
+    assert mock.store[other_service] == "other-key"
+
+
+def test_login_restores_profile_and_keys_when_service_reload_fails(installed_terminal, monkeypatch):
+    mock = installed_terminal
+    preset = terminal.MODEL_PROVIDERS[0]
+    service = terminal.model_key_service(preset.base_url)
+    mock.store[service] = "previous-scoped-key"
+    picks = iter(("1", "1", "2"))
+    monkeypatch.setattr("builtins.input", lambda _: next(picks))
+    monkeypatch.setattr(terminal, "_masked_key", lambda _: "replacement-key")
+    restarts = []
+
+    def restart():
+        current = terminal.legacy.load_config(mock.config_path)
+        restarts.append((current["model_base_url"], mock.store[service]))
+        if len(restarts) == 1:
+            terminal.legacy.save_config(mock.config_path, {**current, "workspace": "changed"})
+            raise terminal.legacy.CLIError("replacement-key appeared in native error")
+
+    monkeypatch.setattr(terminal, "_restart_background_service", restart)
+    with pytest.raises(terminal.legacy.CLIError, match="previous model settings were restored") as error:
+        terminal.login(ui=mock.ui)
+    assert "replacement-key" not in str(error.value)
+    assert restarts == [(preset.base_url, "replacement-key"), (mock.config["model_base_url"], "previous-scoped-key")]
+    assert terminal.legacy.load_config(mock.config_path) == {**mock.config, "workspace": "changed"}
+
+
+def test_terminal_save_preserves_model_changed_by_another_terminal(installed_terminal):
+    mock = installed_terminal
+    profile = {
+        "model_base_url": terminal.MODEL_PROVIDERS[0].base_url,
+        "model": terminal.MODEL_PROVIDERS[0].models[0].model_id,
+        "model_key_source": "saved",
+        "model_json_mode": False,
+    }
+    terminal.legacy.save_config(mock.config_path, {**mock.config, **profile})
+    terminal._save({**mock.config, "workspace": "new-workspace"})
+    assert terminal.legacy.load_config(mock.config_path) == {**mock.config, **profile, "workspace": "new-workspace"}
+
+
+def test_saved_profile_rotates_and_removes_only_its_endpoint_key(installed_terminal, monkeypatch):
+    mock = installed_terminal
+    preset, other = terminal.MODEL_PROVIDERS[:2]
+    scoped = terminal.model_key_service(preset.base_url)
+    other_scoped = terminal.model_key_service(other.base_url)
+    terminal.legacy.save_config(mock.config_path, {
+        **mock.config, "model_base_url": preset.base_url, "model_key_source": "saved",
+    })
+    mock.store.update({scoped: "previous-key", other_scoped: "other-key"})
+    monkeypatch.setenv("LIGHTHOUSE_MODEL_API_KEY", "unused-environment-key")
+    monkeypatch.setattr(terminal, "_masked_key", lambda _: "new-key")
+    reloaded = []
+    monkeypatch.setattr(terminal, "_restart_background_service", lambda: reloaded.append(mock.store.get(scoped)))
+
+    assert terminal.model_key(ui=mock.ui) == 0
+    assert terminal.logout(ui=mock.ui) == 0
+    assert reloaded == ["new-key", None]
+    assert mock.store == {terminal.MODEL_KEY_SERVICE: "old-key", other_scoped: "other-key"}
+
+
+@pytest.mark.parametrize(("slash_command", "command_handler"), [("/model-key", "model_key"), ("/login", "login")])
+def test_interactive_credential_failure_leaves_prompt_open(monkeypatch, slash_command, command_handler):
+    lines = iter([slash_command, "/exit"])
     errors = []
     ui = SimpleNamespace(prompt=lambda **kwargs: next(lines), session=lambda _: None, busy=lambda _: nullcontext(), error=errors.append)
     monkeypatch.setattr(terminal_v4, "ObservatoryTerminal", lambda **kwargs: ui)
@@ -173,6 +287,6 @@ def test_interactive_model_key_reports_errors_and_leaves_prompt_open(monkeypatch
     def fail(**kwargs):
         raise terminal.legacy.CLIError("Service reload failed.")
 
-    monkeypatch.setattr(terminal, "model_key", fail)
+    monkeypatch.setattr(terminal, command_handler, fail)
     assert terminal_v4.interactive() == 0
     assert errors == ["Service reload failed."]

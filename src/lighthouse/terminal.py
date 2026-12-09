@@ -16,18 +16,23 @@ from prompt_toolkit import prompt
 from prompt_toolkit.clipboard import DummyClipboard
 from prompt_toolkit.history import DummyHistory
 from prompt_toolkit.utils import is_dumb_terminal
+from rich.text import Text
 
 from . import cli as legacy
+from .desktop_location import local_desktop_path
 from .local_service import _matching_default_instance, _wait_until_healthy
+from .model_presets import MODEL_PROVIDERS, ProviderPreset, provider_for_url
 from .secrets import (
     CONTROL_KEY_SERVICE,
     MODEL_KEY_SERVICE,
     SecretStoreError,
+    canonical_model_base_url,
     control_api_key,
     keychain_available,
     keychain_delete,
     keychain_get,
     keychain_set,
+    model_key_service,
     secret_store_name,
 )
 from .ui import SwissTerminal
@@ -39,6 +44,7 @@ LEGACY_COMMANDS = {
     "confirm", "operation", "events", "receipt", "agent", "agent-show",
     "agent-resume", "agent-input", "agent-events",
 }
+_MODEL_PROFILE_KEYS = ("model_base_url", "model", "model_key_source", "model_json_mode")
 
 
 def _config() -> tuple[Path, dict[str, Any]]:
@@ -48,15 +54,16 @@ def _config() -> tuple[Path, dict[str, Any]]:
 
 
 def _save(config: dict[str, Any]) -> None:
-    path, _current = _config()
-    # A terminal can remain open while another process enables PostgreSQL.
+    path, current = _config()
+    # Other terminals can change the model profile or PostgreSQL settings.
     value = {key: item for key, item in config.items() if key != "active_database_mode"}
     for key in (
         "database_url", "database_enabled", "database_managed", "database_mode",
         "database_port", "postgres_bin", "postgres_data_dir",
+        *_MODEL_PROFILE_KEYS,
     ):
-        if key in _current:
-            value[key] = _current[key]
+        if key in current:
+            value[key] = current[key]
         else:
             value.pop(key, None)
     legacy.save_config(path, value)
@@ -119,48 +126,231 @@ def _masked_key(label: str) -> str:
         raise legacy.CLIError(error) from None
 
 
+def _choose_number(ui: SwissTerminal, title: str, labels: list[str]) -> int | None:
+    choices = {str(number): index for index, number in enumerate(range(1, len(labels) + 1))}
+    rows = [title, *(f"  {number}. {labels[index]}" for number, index in choices.items()), "  0. Cancel"]
+    ui.console.print(Text("\n".join(rows)))
+    while True:
+        answer = input("Choose a number: ").strip()
+        if answer in {"", "0"}:
+            return None
+        if answer in choices:
+            return choices[answer]
+        ui.error(f"Enter a number from 0 to {len(labels)}.")
+
+
+def _canonical_endpoint(value: Any) -> str:
+    try:
+        return canonical_model_base_url(str(value or "").strip())
+    except ValueError:
+        return ""
+
+
+def _choose_model(ui: SwissTerminal, config: dict[str, Any]) -> tuple[str, str, ProviderPreset | None] | None:
+    saved_profile = config.get("model_key_source") == "saved"
+    current_endpoint = _canonical_endpoint(
+        (not saved_profile and os.environ.get("LIGHTHOUSE_MODEL_BASE_URL", "").strip())
+        or config.get("model_base_url")
+    )
+    current_model = str(
+        (not saved_profile and os.environ.get("LIGHTHOUSE_MODEL", "").strip()) or config.get("model") or ""
+    ).strip()
+    current_provider = provider_for_url(current_endpoint) if current_endpoint else None
+    labels = [
+        preset.label + (" (current provider)" if preset == current_provider else "")
+        for preset in MODEL_PROVIDERS
+    ]
+    if current_endpoint and current_provider is None:
+        labels.append(f"Current custom endpoint ({current_endpoint})")
+    selected = _choose_number(ui, "Model provider", [*labels, "Custom endpoint"])
+    if selected is None:
+        return None
+    if selected < len(MODEL_PROVIDERS):
+        provider = MODEL_PROVIDERS[selected]
+        endpoint = current_endpoint if provider == current_provider else canonical_model_base_url(provider.base_url)
+    elif selected < len(labels):
+        provider = None
+        endpoint = current_endpoint
+    else:
+        custom = input("API base URL (Enter cancels): ").strip()
+        if not custom:
+            return None
+        endpoint = _canonical_endpoint(custom)
+        if not endpoint:
+            raise legacy.CLIError("Enter an HTTP or HTTPS API base URL without credentials, a query or a fragment.")
+        provider = provider_for_url(endpoint)
+
+    models: dict[str, str] = {}
+    if endpoint == current_endpoint and current_model:
+        models[current_model] = f"{current_model} (current model)"
+    if provider is not None:
+        for preset in provider.models:
+            models.setdefault(preset.model_id, f"{preset.label} ({preset.model_id})")
+    selected = _choose_number(ui, "Model", [*models.values(), "Custom model ID"])
+    if selected is None:
+        return None
+    if selected < len(models):
+        model = list(models)[selected]
+    else:
+        model = input("Model ID (Enter cancels): ").strip()
+        if not model:
+            return None
+    return endpoint, model, provider
+
+
+def _legacy_key_can_be_reused(config: dict[str, Any], endpoint: str) -> bool:
+    override = os.environ.get("LIGHTHOUSE_MODEL_BASE_URL", "").strip()
+    return (
+        config.get("model_key_source") != "saved"
+        and _canonical_endpoint(config.get("model_base_url")) == endpoint
+        and (not override or _canonical_endpoint(override) == endpoint)
+        and not os.environ.get("LIGHTHOUSE_MODEL_API_KEY", "").strip()
+    )
+
+
+def _model_profile(config: dict[str, Any]) -> dict[str, Any]:
+    return {key: config[key] for key in _MODEL_PROFILE_KEYS if key in config}
+
+
+def _restore_key(service: str, expected: str | None, previous: str | None) -> None:
+    current = keychain_get(service)
+    if current == previous:
+        return
+    if current != expected:
+        raise legacy.CLIError("Another terminal changed the saved credential.")
+    if previous:
+        keychain_set(service, previous)
+    else:
+        keychain_delete(service)
+
+
+def _save_model_setup(
+    path: Path,
+    config: dict[str, Any],
+    profile: dict[str, Any],
+    changes: dict[str, str],
+) -> None:
+    current = legacy.load_config(path)
+    previous_profile = _model_profile(config)
+    if _model_profile(current) != previous_profile:
+        raise legacy.CLIError("Another terminal changed the model settings. Run `lh login` again.")
+    previous_keys: dict[str, str | None] = {}
+    config_attempted = False
+    restart_attempted = False
+    try:
+        for service, value in changes.items():
+            previous_keys[service] = keychain_get(service)
+            keychain_set(service, value)
+        config_attempted = True
+        legacy.save_config(path, {**current, **profile})
+        restart_attempted = True
+        _restart_background_service()
+    except (legacy.CLIError, SecretStoreError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+        try:
+            if config_attempted:
+                latest = legacy.load_config(path)
+                active_profile = _model_profile(latest)
+                if active_profile == profile:
+                    for key in _MODEL_PROFILE_KEYS:
+                        latest.pop(key, None)
+                    legacy.save_config(path, {**latest, **previous_profile})
+                elif active_profile != previous_profile:
+                    raise legacy.CLIError("Another terminal changed the model settings.")
+            for service, previous in previous_keys.items():
+                _restore_key(service, changes[service], previous)
+        except (legacy.CLIError, SecretStoreError, OSError, ValueError, KeyboardInterrupt):
+            raise legacy.CLIError(
+                "Model setup failed and the previous settings could not be fully restored. Run `lh doctor`."
+            ) from None
+        if restart_attempted:
+            try:
+                _restart_background_service()
+            except (legacy.CLIError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+                raise legacy.CLIError(
+                    "The previous model settings were restored. Run `lh doctor` to check why LightHouse could not restart."
+                ) from None
+        raise legacy.CLIError("Model setup failed. The previous model settings were restored. Run `lh doctor` before retrying.") from None
+
+
+def _complete_model_setup(path: Path, config: dict[str, Any], ui: SwissTerminal) -> bool:
+    selection = _choose_model(ui, config)
+    if selection is None:
+        return False
+    endpoint, model, provider = selection
+    service = model_key_service(endpoint)
+    saved = keychain_get(service)
+    previous = keychain_get(MODEL_KEY_SERVICE) if not saved and _legacy_key_can_be_reused(config, endpoint) else None
+    labels = ["Reuse the saved key"] if saved else ["Reuse the previous key for this endpoint"] if previous else []
+    selected = _choose_number(ui, "Model API key", [*labels, "Enter a new key"])
+    if selected is None:
+        return False
+    changes: dict[str, str] = {}
+    if selected == len(labels):
+        if provider is not None and provider.keys_url:
+            ui.console.print(Text(f"Get an API key: {provider.keys_url}"))
+        key = _masked_key("Model API key (shown as *, Enter cancels): ")
+        if not key:
+            return False
+        changes[service] = key
+    elif previous:
+        changes[service] = previous
+    elif keychain_get(service) != saved:
+        raise legacy.CLIError("The saved API key changed. Run `lh login` again.")
+
+    if len(control_api_key()) < 16:
+        changes[CONTROL_KEY_SERVICE] = os.urandom(32).hex()
+    profile = {
+        "model_base_url": endpoint,
+        "model": model,
+        "model_key_source": "saved",
+        "model_json_mode": config.get("model_json_mode", True),
+    }
+    _save_model_setup(path, config, profile, changes)
+    return True
+
+
 def login(*, ui: SwissTerminal | None = None) -> int:
     if not keychain_available():
         raise legacy.CLIError("`lh login` requires macOS Keychain or Windows DPAPI. Use LIGHTHOUSE_MODEL_API_KEY on other systems.")
     ui = ui or SwissTerminal()
     path, config = _config()
-    control_key = None
-    base_default = str(config.get("model_base_url") or "")
-    model_default = str(config.get("model") or "")
+    _require_default_model_installation(config, "lh login")
     try:
-        if len(control_api_key()) < 16:
-            control_key = _masked_key("LightHouse control key (shown as *, leave blank to generate): ") or os.urandom(32).hex()
-        base = input(f"Model API base URL{f' [{base_default}]' if base_default else ''}: ").strip() or base_default
-        model = input(f"Model name{f' [{model_default}]' if model_default else ''}: ").strip() or model_default
-        new_model_key = _masked_key("Model API key (shown as *, Enter cancels): ")
+        completed = _complete_model_setup(path, config, ui)
     except (EOFError, KeyboardInterrupt):
-        new_model_key = ""
-    if not new_model_key:
-        ui.notice("CREDENTIALS", "Model setup canceled.", tone="cyan")
-        return 0
-    if not base or not model:
-        raise legacy.CLIError("Model base URL and model name are required.")
-    if control_key:
-        keychain_set(CONTROL_KEY_SERVICE, control_key)
-    keychain_set(MODEL_KEY_SERVICE, new_model_key)
-    config.update({"url": _base_url(config), "model_base_url": base.rstrip("/"), "model": model, "model_json_mode": True, "actor": config.get("actor") or getpass.getuser()})
-    legacy.save_config(path, config)
-    _restart_background_service()
-    ui.notice("CREDENTIALS", f"Model credentials saved in {secret_store_name()}.", tone="green")
+        completed = False
+    except (SecretStoreError, OSError):
+        raise legacy.CLIError("Could not access the native credential store. Check your account's access and retry.") from None
+    message = f"Model settings saved and LightHouse restarted. Keys are stored in {secret_store_name()}." if completed else "Model setup canceled."
+    ui.notice("CREDENTIALS", message, tone="green" if completed else "cyan")
     return 0
+
+
+def _require_default_model_installation(config: dict[str, Any], command: str) -> None:
+    if os.environ.get("LIGHTHOUSE_INSTANCE_ID", "default") != "default" or not _matching_default_instance(_base_url(config)):
+        raise legacy.CLIError(f"Run `{command}` from the default local LightHouse installation.")
+
+
+def _configured_model_key_service(config: dict[str, Any]) -> str:
+    if config.get("model_key_source") != "saved":
+        return MODEL_KEY_SERVICE
+    endpoint = _canonical_endpoint(config.get("model_base_url"))
+    if not endpoint:
+        raise legacy.CLIError("The saved model endpoint is invalid. Run `lh login` to set it up again.")
+    return model_key_service(endpoint)
 
 
 def model_key(*, ui: SwissTerminal | None = None) -> int:
     ui = ui or SwissTerminal()
-    if os.environ.get("LIGHTHOUSE_MODEL_API_KEY", "").strip():
+    _path, config = _config()
+    service = _configured_model_key_service(config)
+    if service == MODEL_KEY_SERVICE and os.environ.get("LIGHTHOUSE_MODEL_API_KEY", "").strip():
         raise legacy.CLIError(
             "LIGHTHOUSE_MODEL_API_KEY takes precedence over the saved key. Update or remove that environment override before retrying."
         )
     if not keychain_available():
         raise legacy.CLIError("Set LIGHTHOUSE_MODEL_API_KEY in the LightHouse service environment and restart the service.")
-    _path, config = _config()
-    if os.environ.get("LIGHTHOUSE_INSTANCE_ID", "default") != "default" or not _matching_default_instance(_base_url(config)):
-        raise legacy.CLIError("Run `lh model-key` from the default local LightHouse installation.")
+    _require_default_model_installation(config, "lh model-key")
 
     try:
         replacement = _masked_key("New model API key (shown as *, Enter cancels): ")
@@ -171,8 +361,11 @@ def model_key(*, ui: SwissTerminal | None = None) -> int:
         return 0
 
     try:
-        previous = keychain_get(MODEL_KEY_SERVICE)
-        keychain_set(MODEL_KEY_SERVICE, replacement)
+        latest_path, latest_config = _config()
+        if latest_path != _path or _configured_model_key_service(latest_config) != service:
+            raise legacy.CLIError("The configured model endpoint changed. Run `lh model-key` again.")
+        previous = keychain_get(service)
+        keychain_set(service, replacement)
     except (SecretStoreError, OSError, ValueError):
         raise legacy.CLIError("Could not update the native credential store. Check your account's access and retry.") from None
 
@@ -180,15 +373,8 @@ def model_key(*, ui: SwissTerminal | None = None) -> int:
         _restart_background_service()
     except (legacy.CLIError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
         try:
-            if keychain_get(MODEL_KEY_SERVICE) != replacement:
-                raise legacy.CLIError(
-                    "LightHouse could not reload the model key and the saved credential changed. Run `lh doctor` before retrying."
-                )
-            if previous:
-                keychain_set(MODEL_KEY_SERVICE, previous)
-            else:
-                keychain_delete(MODEL_KEY_SERVICE)
-        except (SecretStoreError, OSError, ValueError, KeyboardInterrupt):
+            _restore_key(service, replacement, previous)
+        except (legacy.CLIError, SecretStoreError, OSError, ValueError, KeyboardInterrupt):
             raise legacy.CLIError(
                 "LightHouse could not reload the model key or restore the native credential. Check the credential store and run `lh doctor`."
             ) from None
@@ -214,7 +400,27 @@ def _interactive_model_key(line: str, ui: SwissTerminal) -> None:
 
 
 def logout(*, ui: SwissTerminal | None = None) -> int:
-    removed = keychain_delete(MODEL_KEY_SERVICE)
+    _path, config = _config()
+    service = _configured_model_key_service(config)
+    if service == MODEL_KEY_SERVICE:
+        removed = keychain_delete(service)
+    else:
+        _require_default_model_installation(config, "lh logout")
+        try:
+            previous = keychain_get(service)
+            removed = keychain_delete(service) if previous else False
+        except (SecretStoreError, OSError, ValueError):
+            raise legacy.CLIError("Could not remove the saved model key. Check access to the native credential store.") from None
+        if removed:
+            try:
+                _restart_background_service()
+            except (legacy.CLIError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+                try:
+                    _restore_key(service, None, previous)
+                    _restart_background_service()
+                except (legacy.CLIError, SecretStoreError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+                    raise legacy.CLIError("Model logout did not finish. Run `lh doctor` to check the service and credential store.") from None
+                raise legacy.CLIError("The key was restored after LightHouse could not restart. Run `lh doctor` before retrying.") from None
     (ui or SwissTerminal()).notice("CREDENTIALS", "Model credential removed." if removed else "No model credential was stored.", tone="cyan")
     return 0
 
@@ -298,9 +504,14 @@ def _scan_memory(client: legacy.Client, config: dict[str, Any], ui: SwissTermina
 
 def init_project(path: str | None = None, *, ui: SwissTerminal | None = None) -> int:
     ui = ui or SwissTerminal()
+    if path and path.casefold() == "desktop":
+        project = local_desktop_path()
+        if project is None:
+            raise legacy.CLIError("LightHouse could not find this account's Desktop folder.")
+    else:
+        project = Path(path or os.getcwd())
     _path, config = _config()
     client = _client(config)
-    project = Path(path or os.getcwd())
     with ui.busy("WORKSPACE / BIND SYSTEM + DESKTOP"):
         workspace_id = ensure_workspace(client, config, project)
     _scan_memory(client, config, ui)
@@ -484,9 +695,12 @@ def interactive() -> int:
         elif line == "/doctor":
             doctor(ui=ui)
         elif line == "/login":
-            login(ui=ui)
-            _path, config = _config()
-            client = _client(config)
+            try:
+                login(ui=ui)
+                _path, config = _config()
+                client = _client(config)
+            except (legacy.CLIError, OSError, ValueError) as exc:
+                ui.error(str(exc))
         elif line.startswith("/receipt "):
             operation_id = line.split(maxsplit=1)[1]
             with ui.busy("RECEIPT / LOAD"):

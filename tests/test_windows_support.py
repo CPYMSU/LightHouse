@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -23,14 +24,14 @@ class Runner:
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
 
-def windows_system_target() -> Target:
+def windows_system_target(cwd: str = r"C:\work") -> Target:
     config = validate_target_config(
         TargetKind.SYSTEM,
         {
             "transport": "local",
             "platform": "windows",
-            "default_cwd": r"C:\work",
-            "allowed_roots": [r"C:\work"],
+            "default_cwd": cwd,
+            "allowed_roots": [cwd],
             "shell": "powershell.exe",
         },
     )
@@ -123,6 +124,62 @@ def test_windows_system_wraps_local_commands_in_powershell(monkeypatch):
     assert "git status --short --branch" in calls[0][-1]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 integration")
+@pytest.mark.parametrize("git_available", [True, False])
+def test_windows_project_context_in_plain_directory(tmp_path, monkeypatch, git_available):
+    if git_available and not shutil.which("git.exe"):
+        pytest.skip("Git is unavailable")
+    if not git_available:
+        powershell = shutil.which("powershell.exe")
+        if not powershell:
+            pytest.skip("Windows PowerShell is unavailable")
+        monkeypatch.setenv("PATH", str(Path(powershell).parent))
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    html_file = "preview-花園.html"
+    (tmp_path / html_file).write_text("<!doctype html>", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Project instructions", encoding="utf-8")
+    nested = tmp_path / "subfolder"
+    nested.mkdir()
+    (nested / "details.txt").write_text("Subfolder details", encoding="utf-8")
+
+    result = SystemExecutor().execute(
+        CapabilityRegistry().get("system.project.context.v1"),
+        windows_system_target(str(tmp_path)),
+        {},
+    )
+
+    assert result.ok, result.result
+    assert set(result.result["files"]) == {"AGENTS.md", html_file}
+    assert result.result["instructions"][0]["content"].strip() == "Project instructions"
+    assert result.result["git_status"] == {"is_repository": False}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 integration")
+def test_windows_project_context_in_git_repository(tmp_path, monkeypatch):
+    git = shutil.which("git.exe")
+    if not git:
+        pytest.skip("Git is unavailable")
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    subprocess.run([git, "init", "--quiet"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    (tmp_path / "ignored.txt").write_text("Ignored file", encoding="utf-8")
+    nested = tmp_path / "subfolder"
+    nested.mkdir()
+    (nested / "index.html").write_text("<!doctype html>", encoding="utf-8")
+
+    result = SystemExecutor().execute(
+        CapabilityRegistry().get("system.project.context.v1"),
+        windows_system_target(str(tmp_path)),
+        {},
+    )
+
+    assert result.ok, result.result
+    assert set(result.result["files"]) == {".gitignore", "subfolder/index.html"}
+    assert result.result["git_status"]["stdout"].startswith("##")
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI integration")
 def test_windows_dpapi_round_trip(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
@@ -156,6 +213,7 @@ def test_windows_public_installer_refreshes_current_session_command_path():
     assert "Get-Command lh.cmd" in script
     assert script.count("Sync-LightHouseCommandPath") >= 3
     assert "LightHouse is ready. Run: lh" in script
+    assert script.index("-Stage Finalize -ExpectBasic") < script.index("with lh login.")
 
 
 def test_windows_application_core_never_starts_service_or_waits_for_health():
@@ -164,9 +222,10 @@ def test_windows_application_core_never_starts_service_or_waits_for_health():
     assert "Start-ScheduledTask" not in script
     assert "Wait-ApiHealth" not in script
     assert "Windows DPAPI" in script
-    assert "Model API key" in script
     assert "database preparation did not provide database_url" not in script
-    assert "press Enter to set up later" in script
+    assert "Read-Host" not in script
+    assert "$Config['model_key_source'] -ne 'saved'" in script
+    assert "$env:LIGHTHOUSE_MODEL_API_KEY" in script
     assert 'set "PYTHONUTF8=1"' in script
 
 

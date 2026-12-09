@@ -128,23 +128,8 @@ function Install-WingetPackage([string]$Id) {
     }
 }
 
-function ConvertTo-PlainText([Security.SecureString]$Secure) {
-    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
-    try {
-        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-    }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
-    }
-}
-
-function Test-LightHouseSecret([string]$Python, [string]$Kind) {
-    $script = if ($Kind -eq 'control') {
-        "from lighthouse.secrets import CONTROL_KEY_SERVICE, keychain_get; print('1' if len(keychain_get(CONTROL_KEY_SERVICE) or '') >= 16 else '0')"
-    }
-    else {
-        "from lighthouse.secrets import MODEL_KEY_SERVICE, keychain_get; print('1' if keychain_get(MODEL_KEY_SERVICE) else '0')"
-    }
+function Test-LightHouseControlSecret([string]$Python) {
+    $script = "from lighthouse.secrets import CONTROL_KEY_SERVICE, keychain_get; print('1' if len(keychain_get(CONTROL_KEY_SERVICE) or '') >= 16 else '0')"
     $value = (& $Python -c $script 2>$null | Out-String).Trim()
     return $value -eq '1'
 }
@@ -234,45 +219,26 @@ if ($env:LIGHTHOUSE_API_KEY) {
     if ($env:LIGHTHOUSE_API_KEY.Trim().Length -lt 16) { Fail 'LIGHTHOUSE_API_KEY must be at least 16 characters' }
     Set-LightHouseSecret $VenvPython $ControlService $env:LIGHTHOUSE_API_KEY.Trim()
 }
-elseif (-not (Test-LightHouseSecret $VenvPython 'control')) {
+elseif (-not (Test-LightHouseControlSecret $VenvPython)) {
     $random = New-Object byte[] 48
     $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $generator.GetBytes($random) } finally { $generator.Dispose() }
     Set-LightHouseSecret $VenvPython $ControlService ([Convert]::ToBase64String($random))
 }
 
-$ModelBaseUrl = if ($env:LIGHTHOUSE_MODEL_BASE_URL) {
-    $env:LIGHTHOUSE_MODEL_BASE_URL
-}
-elseif ($Config.ContainsKey('model_base_url')) {
-    [string]$Config['model_base_url']
-}
-else { '' }
-
-$ModelName = if ($env:LIGHTHOUSE_MODEL) {
-    $env:LIGHTHOUSE_MODEL
-}
-elseif ($Config.ContainsKey('model')) {
-    [string]$Config['model']
-}
-else { '' }
-
-if (-not $ModelBaseUrl) {
-    $ModelBaseUrl = Read-Host 'Model API base URL (for example https://api.openai.com/v1, or press Enter to set up later)'
-}
-if ($ModelBaseUrl) {
-    if (-not $ModelName) { $ModelName = Read-Host 'Model name' }
+if ($Config['model_key_source'] -ne 'saved') {
+    $ModelBaseUrl = ([string]$env:LIGHTHOUSE_MODEL_BASE_URL).Trim()
+    $ModelName = ([string]$env:LIGHTHOUSE_MODEL).Trim()
     $ModelKey = ([string]$env:LIGHTHOUSE_MODEL_API_KEY).Trim()
-    if ($ModelName -and -not $ModelKey -and -not (Test-LightHouseSecret $VenvPython 'model')) {
-        $ModelKey = ConvertTo-PlainText (Read-Host 'Model API key (or press Enter to set up later)' -AsSecureString)
+    if ($ModelBaseUrl) { $Config['model_base_url'] = $ModelBaseUrl.TrimEnd('/') }
+    if ($ModelName) { $Config['model'] = $ModelName }
+    if ($ModelKey -and $Config['model_base_url'] -and $Config['model']) {
+        Set-LightHouseSecret $VenvPython $ModelService $ModelKey
     }
-    if ($ModelKey) { Set-LightHouseSecret $VenvPython $ModelService $ModelKey }
 }
 
 $Config['url'] = "http://127.0.0.1:$ApiPort"
-$Config['model_base_url'] = ([string]$ModelBaseUrl).Trim().TrimEnd('/')
-$Config['model'] = $ModelName
-$Config['model_json_mode'] = $true
+if (-not $Config.ContainsKey('model_json_mode')) { $Config['model_json_mode'] = $true }
 $Config['actor'] = $env:USERNAME
 $Config['host'] = '127.0.0.1'
 $Config['port'] = $ApiPort
