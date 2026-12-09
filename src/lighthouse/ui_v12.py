@@ -57,18 +57,19 @@ class ObservatoryTerminal(SwissTerminal):
         self.set_observe_mode(observe_mode, announce=False)
 
     def compact_header(self, project: str, version: str, *, basic: bool = False) -> None:
-        title = f"LightHouse {version}"
-        if basic:
-            title += " · Basic mode"
-        self.console.print(_message_text(title, f"bold {PAPER}"))
-        hint = "  ·  /help"
+        metadata = f" {version}" + (" · Basic mode" if basic else "")
+        self.console.print(Text.assemble(
+            ("╲◆╱", f"bold {AMBER}"), ("  LightHouse", f"bold {PAPER}"), (metadata, INK_3),
+        ))
+
+        tower = Text(" ║   ", style=CYAN)
+        hint = Text.assemble(("  ·  ", INK_3), ("/help", CYAN))
         project_line = Text(project, style=INK_3)
-        available = max(1, self.console.width - len(hint))
+        available = max(1, self.console.width - tower.cell_len - hint.cell_len)
         if project_line.cell_len > available:
             project_line = Text(Path(project).name or project, style=INK_3)
             project_line.truncate(available, overflow="ellipsis")
-        project_line.append(hint)
-        self.console.print(project_line)
+        self.console.print(Text.assemble(tower, project_line, hint))
         self.console.print()
 
     def prompt(self, *, mode: str, project: str, session=None) -> str:

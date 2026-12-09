@@ -37,7 +37,7 @@ def test_compact_startup_and_prompt_omit_the_dashboard(monkeypatch):
     monkeypatch.setattr(ui.console, "input", read_input)
     assert ui.input_required("Use the current branch?") == "yes"
     assert output.getvalue().splitlines() == [
-        "LightHouse 1.8.0 · Basic mode", "C:/project  ·  /help", "", "Use the current branch?",
+        "╲◆╱  LightHouse 1.8.0 · Basic mode", " ║   C:/project  ·  /help", "", "Use the current branch?",
     ]
 
 
@@ -62,7 +62,7 @@ def test_compact_header_keeps_the_project_name_and_help_on_narrow_terminals():
     output = StringIO()
     ui = ExecutionObservatoryTerminal(Console(file=output, width=32), compact=True)
     ui.compact_header("C:/work/long/parent/with/many/segments/demo", "1.8.0")
-    assert output.getvalue().splitlines() == ["LightHouse 1.8.0", "demo  ·  /help", ""]
+    assert output.getvalue().splitlines() == ["╲◆╱  LightHouse 1.8.0", " ║   demo  ·  /help", ""]
 
 
 def test_compact_failure_and_warning_remain_actionable_without_duplication():
