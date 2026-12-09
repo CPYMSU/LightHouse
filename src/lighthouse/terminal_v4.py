@@ -23,7 +23,7 @@ _OBSERVE_MODES = {"off", "focus", "balanced", "verbose"}
 
 
 def auto_mode_enabled(config: dict[str, Any]) -> bool:
-    """Whether action-time permission cards offer a Run-scoped Auto option."""
+    """Whether permission cards offer the engine's Auto option."""
     return bool(config.get(AUTO_MODE_KEY, True))
 
 
@@ -108,10 +108,11 @@ def set_auto_mode(
     config[AUTO_MODE_KEY] = bool(enabled)
     base._save(config)
     if ui is not None:
+        scope = "conversation" if config.get("active_database_mode") == "basic" else "run"
         ui.notice(
             "AUTO MODE",
             (
-                "Enabled. LightHouse offers one Run-wide authorization when the first governed action needs permission."
+                f"Enabled. LightHouse offers approval for the {scope} at the first eligible action."
                 if enabled
                 else "Disabled. Each governed operation asks for exact one-time permission."
             ),
@@ -166,10 +167,11 @@ def _auto_command(
 ) -> None:
     requested = str(argument or "status").strip().lower()
     if requested in {"", "status"}:
+        scope = "this conversation" if config.get("active_database_mode") == "basic" else "this run"
         ui.notice(
             "AUTO MODE",
             (
-                "ON — Auto is offered only at the first governed action"
+                f"ON — LightHouse can offer approval for {scope}"
                 if auto_mode_enabled(config)
                 else "OFF — allow each governed operation once"
             ),
@@ -439,6 +441,7 @@ def interactive() -> int:
             "[once] Allow once [auto] Auto-approve this Run [deny] Deny",
             "[once] Allow once [deny] Deny",
             "1 Auto-approve this Run 2 Allow this action 3 Deny",
+            "1 Allow this conversation 2 Allow this action 3 Deny",
             "1 Allow this action 2 Deny",
         }:
             ui.notice("Permission menu", "Choose a number when the permission menu is open.", tone="amber")
@@ -509,7 +512,21 @@ def interactive() -> int:
         elif line.startswith("/observe"):
             _observe_command(line[len("/observe"):].strip(), config=config, ui=ui)
         elif line.startswith("/auto"):
-            _auto_command(line[len("/auto"):].strip(), config=config, ui=ui)
+            argument = line[len("/auto"):].strip()
+            conversation_id = config.get("conversation_id")
+            if (
+                argument.lower() in {"off", "disable", "disabled", "0", "false"}
+                and conversation_id and config.get("active_database_mode") == "basic"
+            ):
+                try:
+                    client.request(
+                        "POST", f"/v1/agent/conversations/{conversation_id}/revoke-approval",
+                        {"actor": str(config.get("actor") or getpass.getuser())},
+                    )
+                except legacy.CLIError as exc:
+                    ui.error(str(exc))
+                    continue
+            _auto_command(argument, config=config, ui=ui)
         elif line.startswith("/capabilities"):
             base._capability_view(client, config, ui, line[len("/capabilities"):].strip())
         elif line.split(maxsplit=1)[:1] == ["/model-key"]:

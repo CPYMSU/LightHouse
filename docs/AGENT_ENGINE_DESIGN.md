@@ -25,6 +25,8 @@ flowchart LR
     T["lh 終端"] --> L["LightHouse 本機 API"]
     L --> S["工作區、會話對應與 Run 狀態"]
     L --> A["引擎介面"]
+    L --> P["LightHouse 對話授權"]
+    A --> N["LightHouse 原生執行迴圈"]
     A --> O["OpenCode HTTP 服務"]
     O --> M["使用者選擇的模型"]
     O --> F["工作區工具與測試"]
@@ -34,7 +36,7 @@ flowchart LR
 
 1. **開會話。** 以帳戶和已解析的工作區隔離引擎會話，同一會話依序處理任務。LightHouse 將引擎種類、版本、會話 ID、Run ID 和終態存到內嵌 SQLite 檔案。現有 `/v1/agent/runs` 和精簡終端繼續接收同一格式。Windows Desktop 由 Known Folder API 確認，`/init desktop` 切換到該目錄。
 2. **執行及檢查。** 上游引擎負責思考、工具呼叫、結果觀察與錯誤後的下一步。工作區允許修改時，代理先讀檔、修改，再執行相關測試或讀回輸出。LightHouse 依已查到的檔案、工具結果或測試退出碼呈現完成與否。時間、工具錯誤和重試達到上限時停止並保留最後一筆可核實狀態。
-3. **處理批准。** 保留數字選單。LightHouse 把批准綁到同一 Run、工具與工作區，對範圍內的每筆上游請求個別回覆一次允許。OpenCode 的 `always` 會記住規則，單次 Run 使用 `once`。拒絕、取消、工具範圍變更及新任務會使未使用的批准失效。任意命令與工作區外寫入須經過實際的程序隔離及權限檢查。 [OpenCode 權限](https://opencode.ai/docs/permissions)
+3. **處理批准。** Basic 模式可批准一次動作，或批准同一對話內後續的工作區編輯和終端命令。LightHouse 把批准綁到操作者、工作區與對話，對符合範圍的 OpenCode 請求逐筆回覆 `once`。命令以使用者的作業系統權限執行。`/auto off` 撤銷對話授權，`/new` 開啟需重新授權的對話。 [OpenCode 權限](https://opencode.ai/docs/permissions)
 4. **重新連線。** 事件串流支援即時顯示。斷線時再查上游會話、訊息及待處理批准，依上游識別碼去重。先驗證固定版本的會話日誌游標涵蓋哪些事件，再用它補讀。若無法確定寫入有沒有發生，先檢查操作結果或檔案狀態，再決定是否重試。金鑰由本機密鑰儲存庫注入所選引擎，排除於記錄、事件和命令列之外。 [OpenCode 會話日誌](https://opencode.ai/docs/build/api#experimental.session.log)
 
 新增一個本機引擎接入模組，提供建立或接續會話、開始或中止任務、訂閱事件、查詢狀態和回覆批准。先接 OpenCode 的 `POST /api/session`、`POST /api/session/{sessionID}/prompt`、`GET /api/event` 及會話查詢，再將工具結果映射到現有 Run 畫面。先訂閱事件再送任務，批准回覆走獨立請求，讓正在等批准的任務能繼續。以回歸案例跑通普通 `lh` 入口後，再決定預設使用哪一個引擎。 [OpenCode HTTP API](https://opencode.ai/docs/build/api)
@@ -43,6 +45,12 @@ flowchart LR
 
 - PowerShell 5.1 安裝後，無 PostgreSQL 可開啟 `lh`。本機引擎無法啟動時，終端說明失敗階段和原因。
 - 非 Git、OneDrive 重新導向桌面、含空格和中文的路徑均能建立檔案。下一句「打開這個文件」使用成功寫入紀錄的絕對路徑。
-- Auto 會執行第一個待批准動作，同範圍後續動作繼續執行。拒絕、不同範圍、不同會話，以及斷線重連都能追溯到底發生了什麼。
+- 一次批准涵蓋同一對話的後續修改和命令。撤銷、切換工作區、開啟新對話和斷線重連時，確認授權和操作紀錄仍能追溯。
 - 設計一個可重現的失敗案例。第一次測試回傳失敗，代理讀取錯誤、修正並重跑，看到通過證據後才回覆完成。無法修正時展示測試錯誤。
 - 使用本機模擬模型驗證協定和邊界，再從支援的雲端或本機供應商中挑選代表模型，重跑同一套任務。接入期間在測試環境比較 OpenCode 與現有 Codex 介面的完成率、需要的批准次數和重新連線結果。
+
+## 自訂原生核心
+
+在 `src/lighthouse/agent.py` 修改原生任務迴圈，在 `src/lighthouse/kernel.py` 修改工具執行與回執，在 `src/lighthouse/run_permissions.py` 修改兩種 Basic 引擎採用的對話授權範圍。可以在同一組驗收測試比較原生執行和 OpenCode。
+
+如果選擇沿用 OpenCode 的 TypeScript 核心，上游 `@opencode/sdk` 可在 JavaScript 程序內嵌入可自訂的核心。LightHouse 的 Python 服務向這個核心發送任務時，仍需一個跨語言介面。把要由 LightHouse 設計的執行與授權邏輯留在原生 Python，可以直接修改並驗證。 [OpenCode SDK](https://opencode.ai/docs/build/sdk/)

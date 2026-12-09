@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -56,6 +59,53 @@ def _has_digest(path: Path, expected: str) -> bool:
         return False
 
 
+@contextmanager
+def _temporary_sibling(destination: Path) -> Iterator[Path]:
+    # The new file inherits the version directory's ACL. A same-parent rename preserves it.
+    fd, name = tempfile.mkstemp(prefix=".opencode-", suffix=".tmp", dir=destination.parent)
+    temporary = Path(name)
+    try:
+        os.close(fd)
+        yield temporary
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _reset_windows_acl(binary: Path) -> bool:
+    if os.name != "nt":
+        return True
+    windows = Path(os.environ.get("SystemRoot", ""))
+    if not windows.is_absolute():
+        return False
+    try:
+        result = subprocess.run(
+            [str(windows / "System32" / "icacls.exe"), str(binary), "/reset", "/Q", "/L"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=15, check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _reuse_windows_executable(destination: Path, expected: str) -> bool:
+    try:
+        if not _has_digest(destination, expected):
+            return False
+        links = destination.stat().st_nlink
+    except (PermissionError, FileNotFoundError):
+        # A restricted cache cannot be verified. Try installing a verified replacement.
+        return False
+    if links == 1 and _reset_windows_acl(destination):
+        return True
+    with _temporary_sibling(destination) as replacement:
+        shutil.copyfile(destination, replacement)
+        if not _has_digest(replacement, expected):
+            raise OpenCodeInstallError("The cached OpenCode executable changed during verification")
+        replacement.replace(destination)
+    return True
+
+
 def install_opencode() -> Path:
     machine = platform.machine().lower()
     arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
@@ -64,9 +114,12 @@ def install_opencode() -> Path:
         raise OpenCodeInstallError(f"OpenCode {OPENCODE_VERSION} is not packaged for this platform")
     archive_name, expected = asset
     destination = managed_opencode_path()
+    windows = sys.platform == "win32"
     executable_digest = _WINDOWS_EXECUTABLE_HASHES.get(expected)
     try:
-        if executable_digest and _has_digest(destination, executable_digest):
+        if windows and destination.parent.resolve() != destination.parent:
+            raise OpenCodeInstallError("The managed OpenCode directory points outside its installation path")
+        if windows and executable_digest and _reuse_windows_executable(destination, executable_digest):
             return destination
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".opencode-install-") as temporary:
@@ -85,31 +138,35 @@ def install_opencode() -> Path:
                         output.write(chunk)
             if digest.hexdigest() != expected:
                 raise OpenCodeInstallError("The OpenCode archive did not match the official SHA-256")
-            binary = staging / destination.name
-            with binary.open("wb") as output:
-                if archive_name.endswith(".zip"):
-                    with zipfile.ZipFile(archive) as package, package.open(destination.name) as source:
-                        shutil.copyfileobj(source, output)
-                else:
-                    with tarfile.open(archive, "r:gz") as package:
-                        member = package.getmember(destination.name)
-                        if not member.isfile():
-                            raise OpenCodeInstallError("The OpenCode archive did not contain a regular executable")
-                        source = package.extractfile(member)
-                        if source is None:
-                            raise OpenCodeInstallError("The OpenCode executable could not be read")
-                        with source:
+            placement = _temporary_sibling(destination) if windows else nullcontext(staging / destination.name)
+            with placement as binary:
+                with binary.open("wb") as output:
+                    if archive_name.endswith(".zip"):
+                        with zipfile.ZipFile(archive) as package, package.open(destination.name) as source:
                             shutil.copyfileobj(source, output)
-            if executable_digest and not _has_digest(binary, executable_digest):
-                raise OpenCodeInstallError("The OpenCode executable did not match the pinned SHA-256")
-            binary.chmod(0o755)
-            binary.replace(destination)
+                    else:
+                        with tarfile.open(archive, "r:gz") as package:
+                            member = package.getmember(destination.name)
+                            if not member.isfile():
+                                raise OpenCodeInstallError("The OpenCode archive did not contain a regular executable")
+                            source = package.extractfile(member)
+                            if source is None:
+                                raise OpenCodeInstallError("The OpenCode executable could not be read")
+                            with source:
+                                shutil.copyfileobj(source, output)
+                if executable_digest and not _has_digest(binary, executable_digest):
+                    raise OpenCodeInstallError("The OpenCode executable did not match the pinned SHA-256")
+                if not windows:
+                    binary.chmod(0o755)
+                binary.replace(destination)
     except httpx.HTTPStatusError as exc:
         raise OpenCodeInstallError(
             f"GitHub returned HTTP {exc.response.status_code} while downloading OpenCode {OPENCODE_VERSION}"
         ) from None
     except httpx.HTTPError:
         raise OpenCodeInstallError(f"Could not download OpenCode {OPENCODE_VERSION} from GitHub") from None
+    except PermissionError:
+        raise OpenCodeInstallError("Access was denied while updating the managed OpenCode executable") from None
     except (OSError, zipfile.BadZipFile, tarfile.TarError, KeyError):
         raise OpenCodeInstallError(f"Could not extract or save the OpenCode {OPENCODE_VERSION} executable") from None
     return destination

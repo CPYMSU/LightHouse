@@ -318,10 +318,18 @@ the native engine. To use an existing OpenCode v2.5.0 executable, run
 
 OpenCode reuses your selected Chat Completions model. It keeps its conversations
 and run checkpoints on disk without a PostgreSQL service. `/resume [ID]` reopens a
-run, and `/interrupt [ID]` requests that the active OpenCode turn stop. The engine
-asks before editing files or running a shell command. Shell approval covers the
-displayed command once and runs it under your OS account. Use `/init desktop` to
-select the verified Desktop folder before creating or editing files there.
+run, and `/interrupt [ID]` requests that the active OpenCode turn stop. In Basic
+mode, the first approval offers access for the current conversation or for one
+action. Conversation access covers workspace edits and terminal commands across
+later turns in the same workspace. Commands run under your OS account. Use
+`/auto off` to revoke access or `/new` to start a fresh conversation. Use
+`/init desktop` to select the verified Desktop folder before editing files there.
+
+LightHouse owns the approval policy for both Basic engines in
+[`run_permissions.py`](src/lighthouse/run_permissions.py). The native task loop
+lives in [`agent.py`](src/lighthouse/agent.py) and tool dispatch in
+[`kernel.py`](src/lighthouse/kernel.py). These are the starting points for
+changing how LightHouse plans, grants access and executes tools.
 
 [Engine design](docs/AGENT_ENGINE_DESIGN.md) · [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.5.0)
 

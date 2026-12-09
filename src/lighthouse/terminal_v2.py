@@ -131,20 +131,28 @@ def _drive_run(
             pending = snapshot.get("pending_operation") or {}
             ui.confirmation(pending)
             engine_pending = pending.get("engine") == "opencode"
-            can_auto = auto_mode_available and (not engine_pending or bool(pending.get("auto_available")))
+            can_auto = auto_mode_available and bool(pending.get("auto_available", not engine_pending))
+            conversation = can_auto and pending.get("auto_scope_kind") == "conversation"
+            if can_auto and pending.get("auto_summary"):
+                ui.notice("Auto approval scope", str(pending["auto_summary"]), tone="amber")
             chooser = getattr(ui, "permission_choice", None)
             if callable(chooser):
-                choice = chooser(auto_available=can_auto)
+                choice = chooser(auto_available=can_auto, conversation=True) if conversation else chooser(auto_available=can_auto)
             else:
                 choice = "once" if ui.confirm() else "deny"
             operation_id = str(((pending.get("operation") or {}).get("id")) or "")
             if engine_pending:
                 try:
+                    approval = {"actor": actor, "request_id": operation_id, "decision": "reject" if choice == "deny" else choice}
+                    if conversation and choice == "auto":
+                        approval["scope"] = "conversation"
                     snapshot = client.request(
                         "POST",
                         f"/v1/agent/runs/{run_id}/permission",
-                        {"actor": actor, "request_id": operation_id, "decision": "reject" if choice == "deny" else choice},
+                        approval,
                     )
+                    if conversation and choice == "auto" and snapshot.get("run", {}).get("auto_confirm"):
+                        ui.notice("Conversation approved", "Workspace edits and terminal commands are authorized for this conversation.", tone="green")
                 except legacy.CLIError as exc:
                     ui.notice("Approval could not be verified", f"Run {run_id}: {exc}", tone="amber")
                     return snapshot
@@ -159,10 +167,13 @@ def _drive_run(
             if choice == "auto":
                 previous_step_count = len(snapshot.get("steps") or [])
                 try:
+                    approval = {"actor": actor, "background": True}
+                    if conversation:
+                        approval["scope"] = "conversation"
                     snapshot = client.request(
                         "POST",
                         f"/v1/agent/runs/{run_id}/auto-authorize",
-                        {"actor": actor, "background": True},
+                        approval,
                     )
                     transition_deadline = time.monotonic() + 5.0
                     while True:
@@ -179,14 +190,17 @@ def _drive_run(
                             return snapshot
                         time.sleep(0.05)
                         snapshot = client.request("GET", f"/v1/agent/runs/{run_id}")
-                    ui.notice(
-                        "Auto approved",
-                        "Approval applied to this scope." if compact else (
+                    if conversation:
+                        ui.notice("Conversation approved", "Approval applied to this conversation.", tone="green")
+                    elif compact:
+                        ui.notice("Auto approved", "Approval applied to this scope.", tone="green")
+                    else:
+                        ui.notice(
+                            "Auto approved",
                             "Approved actions in this scope continue automatically, "
-                            "while every tool start, result and Receipt remains visible."
-                        ),
-                        tone="green",
-                    )
+                            "while every tool start, result and Receipt remains visible.",
+                            tone="green",
+                        )
                     continue
                 except Exception as exc:
                     ui.notice(

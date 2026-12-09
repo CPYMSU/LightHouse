@@ -121,18 +121,19 @@ class ObservatoryTerminal(SwissTerminal):
             self.notice("OBSERVE MODE", f"{requested.upper()} — {descriptions[requested]}", tone="cyan")
         return requested
 
-    def permission_choice(self, *, auto_available: bool = True) -> str:
+    def permission_choice(self, *, auto_available: bool = True, conversation: bool = False) -> str:
         if not self.console.is_terminal:
             return "deny"
         choices = {"1": "auto", "2": "once", "3": "deny"} if auto_available else {"1": "once", "2": "deny"}
-        labels = {"auto": "Auto-approve this Run", "once": "Allow this action", "deny": "Deny"}
+        label = "Allow this conversation" if conversation else "Auto-approve this Run"
+        labels = {"auto": label, "once": "Allow this action", "deny": "Deny"}
         menu = "  ".join(f"{number} {labels[choice]}" for number, choice in choices.items())
         self.console.print(Text(menu, style=f"bold {PAPER}"))
         try:
             selected = Prompt.ask(
                 Text("Permission", style=f"bold {AMBER}"),
                 choices=list(choices),
-                default="1" if auto_available else "2",
+                default="1" if auto_available and not conversation else "2",
                 show_choices=False,
                 console=self.console,
             )

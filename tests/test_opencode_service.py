@@ -1,3 +1,4 @@
+import ctypes
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -100,6 +101,46 @@ def test_rejects_different_process_or_version(tmp_path, monkeypatch, kwargs, mes
     child.stdin.close.assert_called_once()
     connector.return_value.close.assert_called_once()
     assert not Path(spawn.call_args.kwargs["env"]["OPENCODE_CONFIG"]).parent.exists()
+
+
+def test_create_process_access_denied_reports_safe_windows_error(tmp_path, monkeypatch):
+    service = OpenCodeService(_settings(), state_root=tmp_path)
+    _, connector, spawn = _fake_child(monkeypatch, service, tmp_path)
+    failure = PermissionError(13, "private diagnostic with fixture-provider-key", r"C:\private\opencode.exe")
+    failure.winerror = 5
+    spawn.side_effect = failure
+    with pytest.raises(OpenCodeServiceError, match="Windows denied permission") as caught:
+        service.client()
+    error = caught.value
+    assert error.code == "startup_os_error"
+    assert (error.stage, error.os_error_kind, error.os_error) == ("create_process", "WinError", 5)
+    assert str(error).endswith("(create_process, WinError 5).")
+    assert "private" not in str(error)
+    assert "fixture-provider-key" not in str(error)
+    assert not Path(spawn.call_args.kwargs["env"]["OPENCODE_CONFIG"]).parent.exists()
+    connector.assert_not_called()
+
+
+@pytest.mark.parametrize(("method", "stage", "code"), [
+    ("CreateJobObjectW", "job_create", "startup_os_error"),
+    ("SetInformationJobObject", "job_limits", "startup_os_error"),
+    ("AssignProcessToJobObject", "job_assign", "job_assignment_failed"),
+])
+def test_windows_job_failures_are_distinct_and_remain_blocking(monkeypatch, method, stage, code):
+    kernel = Mock()
+    kernel.CreateJobObjectW.return_value = 100
+    getattr(kernel, method).return_value = 0
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    with pytest.raises(OpenCodeServiceError) as caught:
+        opencode_service._windows_job(Mock(_handle=200))
+    assert (caught.value.code, caught.value.stage, caught.value.os_error) == (code, stage, 5)
+    if stage != "job_create":
+        kernel.CloseHandle.assert_called_once_with(100)
+    if stage == "job_assign":
+        kernel.AssignProcessToJobObject.assert_called_once_with(100, 200)
+    else:
+        kernel.AssignProcessToJobObject.assert_not_called()
 
 
 def test_shutdown_retries_windows_directory_in_use(tmp_path, monkeypatch):

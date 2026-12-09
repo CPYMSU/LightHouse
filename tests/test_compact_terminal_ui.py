@@ -101,10 +101,11 @@ def test_compact_confirmation_preserves_frozen_operations_and_consent_choices(mo
 
     monkeypatch.setattr(Prompt, "ask", choose)
     assert ui.permission_choice() == "auto"
+    assert ui.permission_choice(conversation=True) == "once"
     assert ui.permission_choice(auto_available=False) == "deny"
-    assert offered == [(["1", "2", "3"], "1"), (["1", "2"], "2")]
+    assert offered == [(["1", "2", "3"], "1"), (["1", "2", "3"], "2"), (["1", "2"], "2")]
     text = output.getvalue()
-    for value in ("op-9", "system.file.patch.v1", "target-1", "C:/project/main.py", "example"):
+    for value in ("op-9", "system.file.patch.v1", "target-1", "C:/project/main.py", "example", "Allow this conversation"):
         assert value in text
 
 
