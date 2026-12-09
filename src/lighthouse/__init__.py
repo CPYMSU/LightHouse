@@ -1,3 +1,3 @@
 """LightHouse OS — autonomous PostgreSQL-first AI operating terminal."""
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"

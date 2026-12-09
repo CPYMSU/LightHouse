@@ -27,6 +27,8 @@ _LIVE = {AgentRunStatus.CREATED, AgentRunStatus.RUNNING, AgentRunStatus.AWAITING
 _FILE_ACTIONS = {"edit", "read"}
 _TOOL_LIMIT = 256
 _REPARSE_NAME_SURROGATE = 0x20000000
+_UNRESOLVED_RUN = "An earlier OpenCode run in this workspace is unresolved."
+_ORPHANED_RUN = "OpenCode stopped before the previous run finished. Its outcome could not be verified."
 _STARTUP_FAILURES = {
     "model_not_configured": ("model", "Run lh login to configure a model and save its API key for OpenCode."),
     "invalid_model_url": ("model", "Run lh login to select an HTTPS or local HTTP model endpoint."),
@@ -301,7 +303,7 @@ class OpenCodeAgentRuntime:
                 bound_workspace, bound_profile = _unpack_binding(binding[1])
                 if binding[0] != actor or bound_workspace != workspace_key:
                     raise PermissionError("conversation belongs to a different actor or workspace")
-                if bound_profile != profile:
+                if bound_profile != profile or not binding[2]:
                     binding = None
             turn = _Turn(
                 run_id or str(uuid4()), selected_id if binding else str(uuid4()),
@@ -452,22 +454,114 @@ class OpenCodeAgentRuntime:
                 "DELETE FROM inflight WHERE cwd = ? AND run_id = ?", (os.path.normcase(str(cwd)), run_id),
             )
 
-    def _settle_old_turn(self, turn: _Turn) -> bool:
+    def _settle_old_turn(self, turn: _Turn) -> str | None:
         with closing(self._database()) as connection:
             old = connection.execute(
-                "SELECT inflight.run_id, inflight.session, inflight.message, runs.workspace FROM inflight "
+                "SELECT inflight.run_id, inflight.session, inflight.message, runs.workspace, "
+                "runs.snapshot, runs.session, runs.message FROM inflight "
                 "LEFT JOIN runs ON runs.id = inflight.run_id WHERE inflight.cwd = ?",
                 (os.path.normcase(str(turn.cwd)),),
             ).fetchone()
         if not old:
-            return True
-        if _unpack_binding(old[3])[1] != turn.profile_id:
-            return False
-        previous = _turn_messages(turn.client.messages(old[1]), old[2])
-        if previous and previous[-1].get("type") == "idle":
-            self._clear_journal(turn.cwd, old[0])
-            return True
-        return False
+            return None
+        run_id, session_id, message_id, binding, checkpoint, stored_session, stored_message = old
+        if not checkpoint or not session_id or not message_id or (session_id, message_id) != (stored_session, stored_message):
+            return _UNRESOLVED_RUN
+        saved = json.loads(checkpoint)["run"]
+        workspace_key, profile = _unpack_binding(binding)
+        if saved["id"] != run_id:
+            return _UNRESOLVED_RUN
+        owner = saved["actor"] == turn.actor and workspace_key == turn.workspace_key
+        if profile != turn.profile_id:
+            return (
+                f"{_UNRESOLVED_RUN} Select its previous model profile, then use /interrupt {run_id}."
+                if owner else _UNRESOLVED_RUN
+            )
+        recovery = (
+            f"{_UNRESOLVED_RUN} Use /resume {run_id} to inspect it or /interrupt {run_id} to stop it."
+            if owner else _UNRESOLVED_RUN
+        )
+        try:
+            session = turn.client.session(session_id)
+            directory = (session.get("location") or {}).get("directory")
+            if session.get("id") != session_id or not isinstance(directory, str):
+                return recovery
+            if Path(directory).resolve(strict=True) != turn.cwd:
+                return recovery
+            history = turn.client.messages(session_id)
+            previous = _turn_messages(history, message_id)
+            if previous and previous[-1].get("type") == "idle":
+                self._clear_journal(turn.cwd, run_id)
+                return None
+            with self._lock:
+                earlier_turn = self._turns.get(run_id)
+                restarted = earlier_turn is None or earlier_turn.recovered
+            if not owner or not restarted:
+                return recovery
+            # A bounded history page cannot prove a missing message was never delivered.
+            # Only a run still marked created with a completely empty session qualifies.
+            if not previous and (history or saved["status"] != AgentRunStatus.CREATED):
+                return recovery
+            if previous and previous[-1] is not history[-1]:
+                return recovery
+            if _has_unfinished_tools(previous):
+                return recovery
+            if (
+                turn.client.queued_messages(session_id)
+                or turn.client.permissions(session_id)
+                or session_id in turn.client.active_sessions()
+            ):
+                return recovery
+        except (OSError, RuntimeError, ValueError):
+            return recovery
+
+        self._retire_orphaned_turn(turn, run_id, session_id, message_id, previous)
+        return None
+
+    def _retire_orphaned_turn(
+        self, turn: _Turn, run_id: str, session_id: str, message_id: str, previous: list[dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            old = self._restore(run_id, expected_actor=turn.actor)
+            if old is None or (old.session_id, old.message_id) != (session_id, message_id):
+                raise ValueError("OpenCode run identity changed during recovery")
+            self._project_tools(old, previous)
+            self.repository.append_agent_step(run_id, "engine_reconciled", {"outcome_verified": not previous})
+            if self.repository.get_agent_run(run_id).status in _LIVE:
+                if previous:
+                    self._finish(old, AgentRunStatus.CANCELLED, _ORPHANED_RUN)
+                else:
+                    self._finish(
+                        old, AgentRunStatus.CANCELLED, "OpenCode stopped before submitting the previous run.",
+                        execution_status="not_started",
+                    )
+            else:
+                self._checkpoint(old)
+            with closing(self._database()) as connection, connection:
+                released = connection.execute(
+                    "DELETE FROM inflight WHERE cwd = ? AND run_id = ? AND session = ? AND message = ?",
+                    (os.path.normcase(str(turn.cwd)), run_id, session_id, message_id),
+                )
+                if released.rowcount != 1:
+                    raise ValueError("OpenCode workspace guard changed during recovery")
+                # Keep the old run and transcript, but do not let a later turn resume this session.
+                connection.execute(
+                    "UPDATE conversations SET session = '' WHERE id = ? AND actor = ? AND workspace = ? AND session = ?",
+                    (old.conversation_id, old.actor, _pack_binding(old), session_id),
+                )
+                connection.execute(
+                    "DELETE FROM conversation_approvals WHERE id = ? AND actor = ? AND workspace = ? AND session = ?",
+                    (old.conversation_id, old.actor, _pack_binding(old), session_id),
+                )
+            fresh_conversation = turn.session_id == session_id
+            if fresh_conversation:
+                turn.conversation_id = str(uuid4())
+                turn.session_id = ""
+                self.repository.update_agent_run(turn.run_id, auto_confirm=False, auto_scope={})
+            self.repository.append_agent_step(turn.run_id, "engine_reconciled", {
+                "previous_run_id": run_id, "new_conversation": fresh_conversation,
+            })
+            self._checkpoint(turn)
 
     def _bind_session(self, turn: _Turn) -> None:
         session = turn.client.session(turn.session_id) if turn.session_id else turn.client.create_session(
@@ -513,12 +607,11 @@ class OpenCodeAgentRuntime:
                 if turn.stop.is_set() and task is not None:
                     self._finish(turn, AgentRunStatus.CANCELLED, "OpenCode run interrupted before submission.")
                     return
-                if task is not None and not self._settle_old_turn(turn):
-                    self._finish(
-                        turn, AgentRunStatus.FAILED,
-                        "An earlier OpenCode action in this workspace is unresolved. Check its outcome before starting another run.",
-                    )
-                    return
+                if task is not None:
+                    recovery = self._settle_old_turn(turn)
+                    if recovery:
+                        self._finish(turn, AgentRunStatus.FAILED, recovery)
+                        return
                 self._bind_session(turn)
                 if task is not None:
                     if turn.stop.is_set():
@@ -982,6 +1075,20 @@ def _turn_messages(messages: list[dict[str, Any]], message_id: str) -> list[dict
             if item.get("type") == "idle":
                 break
     return current
+
+
+def _has_unfinished_tools(messages: list[dict[str, Any]]) -> bool:
+    for message in messages:
+        if message.get("type") != "assistant":
+            continue
+        for part in message.get("content", ()):
+            if part.get("type") == "tool":
+                state = part.get("state") or {}
+                if state.get("status") not in {"completed", "error"}:
+                    return True
+                if (state.get("metadata") or {}).get("status") == "running":
+                    return True
+    return False
 
 
 def _public_startup_failure(error: OpenCodeServiceError) -> dict[str, Any]:
