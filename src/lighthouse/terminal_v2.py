@@ -129,11 +129,12 @@ def _drive_run(
             continue
         if status == "awaiting_confirmation":
             pending = snapshot.get("pending_operation") or {}
-            ui.confirmation(pending)
             engine_pending = pending.get("engine") == "opencode"
             can_auto = auto_mode_available and bool(pending.get("auto_available", not engine_pending))
             conversation = can_auto and pending.get("auto_scope_kind") == "conversation"
-            if can_auto and pending.get("auto_summary"):
+            preview = {key: value for key, value in pending.items() if key != "auto_summary" or can_auto}
+            ui.confirmation(preview)
+            if can_auto and not compact and pending.get("auto_summary"):
                 ui.notice("Auto approval scope", str(pending["auto_summary"]), tone="amber")
             chooser = getattr(ui, "permission_choice", None)
             if callable(chooser):
@@ -152,7 +153,7 @@ def _drive_run(
                         approval,
                     )
                     if conversation and choice == "auto" and snapshot.get("run", {}).get("auto_confirm"):
-                        ui.notice("Conversation approved", "Workspace edits and terminal commands are authorized for this conversation.", tone="green")
+                        ui.notice("Conversation approved", "Granted for this conversation.", tone="green")
                 except legacy.CLIError as exc:
                     ui.notice("Approval could not be verified", f"Run {run_id}: {exc}", tone="amber")
                     return snapshot

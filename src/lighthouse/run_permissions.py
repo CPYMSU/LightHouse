@@ -14,7 +14,7 @@ OPENCODE_CONVERSATION_OPERATIONS = frozenset({"edit", "shell"})
 
 def conversation_approval_summary(roots: Iterable[str]) -> str:
     return (
-        "Allow workspace edits and terminal commands throughout this conversation. "
-        "Commands run with your operating-system account's permissions. "
-        "Use /auto off to revoke access. Workspace: " + ", ".join(roots)
+        "Conversation approval covers edits and commands. "
+        "Commands run with your operating-system account's permissions. /auto off revokes access. "
+        "Workspace: " + ", ".join(roots)
     )

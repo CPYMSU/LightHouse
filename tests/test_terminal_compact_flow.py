@@ -2,7 +2,6 @@ from io import StringIO
 
 import pytest
 from rich.console import Console
-from rich.prompt import Prompt
 
 from lighthouse import terminal, terminal_entry, terminal_v4
 
@@ -170,13 +169,13 @@ def test_simple_terminal_keeps_model_key_permissions_and_actionable_failures(ter
         model_key_calls.append(True)
         ui.notice("CREDENTIALS", "Model key updated in the test store.", tone="green")
 
-    def choose_permission(*args, choices, **kwargs):
+    def choose_permission(choices):
         assert "/v1/operations/write-1/confirm-deferred" not in [path for _, path, _ in api.calls]
         choices_seen.extend(choices)
         return "2"
 
     monkeypatch.setattr(terminal, "model_key", rotate_key)
-    monkeypatch.setattr(Prompt, "ask", choose_permission)
+    monkeypatch.setattr("lighthouse.ui_v12.read_approval_key", choose_permission)
     output = run("Write the file", "Fail the request", "/model-key", "Read again")
 
     assert model_key_calls == [True]

@@ -324,6 +324,8 @@ action. Conversation access covers workspace edits and terminal commands across
 later turns in the same workspace. Commands run under your OS account. Use
 `/auto off` to revoke access or `/new` to start a fresh conversation. Use
 `/init desktop` to select the verified Desktop folder before editing files there.
+Press a displayed number to approve or deny immediately. Esc dismisses the
+approval. The detailed view includes the full frozen request.
 
 LightHouse owns the approval policy for both Basic engines in
 [`run_permissions.py`](src/lighthouse/run_permissions.py). The native task loop
