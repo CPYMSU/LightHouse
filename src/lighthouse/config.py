@@ -29,6 +29,13 @@ def _boolean(value: Any, *, default: bool = False) -> bool:
     return str(value).strip().lower() not in {"0", "false", "off", "no"}
 
 
+def normalize_basic_engine(value: Any) -> str:
+    engine = str(value or "native").strip().lower()
+    if engine not in {"native", "opencode"}:
+        raise ValueError("LIGHTHOUSE_BASIC_ENGINE must be native or opencode")
+    return engine
+
+
 def local_config() -> dict[str, Any]:
     path = Path(os.environ.get("LIGHTHOUSE_CONFIG") or base_config_path()).expanduser()
     try:
@@ -61,6 +68,8 @@ class Settings:
     database_managed: bool = False
     database_unavailable: bool = False
     database_configured: bool = False
+    basic_engine: str = "native"
+    opencode_binary: str = "opencode"
 
     @property
     def database_mode(self) -> str:
@@ -159,4 +168,6 @@ class Settings:
                 default=False,
             ),
             rust_kernel_binary=os.environ.get("LIGHTHOUSE_RUST_KERNEL_BINARY", "").strip() or str(local.get("rust_kernel_binary") or "").strip(),
+            basic_engine=normalize_basic_engine(os.environ.get("LIGHTHOUSE_BASIC_ENGINE") or local.get("basic_engine")),
+            opencode_binary=os.environ.get("LIGHTHOUSE_OPENCODE_BINARY", "").strip() or str(local.get("opencode_binary") or "opencode").strip(),
         )

@@ -111,6 +111,7 @@ try {
     Sync-LightHouseCommandPath
     Write-Host 'LightHouse is ready. Run: lh' -ForegroundColor Green
     Write-Host 'Choose an AI provider and model with lh login.'
+    Write-Host 'To try the OpenCode engine after login, run lh engine install.'
     Write-Host 'Database options: lh database status'
 }
 finally {

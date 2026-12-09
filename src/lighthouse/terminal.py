@@ -56,10 +56,11 @@ def _config() -> tuple[Path, dict[str, Any]]:
 def _save(config: dict[str, Any]) -> None:
     path, current = _config()
     # Other terminals can change the model profile or PostgreSQL settings.
-    value = {key: item for key, item in config.items() if key != "active_database_mode"}
+    value = {key: item for key, item in config.items() if key not in {"active_database_mode", "active_agent_engine"}}
     for key in (
         "database_url", "database_enabled", "database_managed", "database_mode",
         "database_port", "postgres_bin", "postgres_data_dir",
+        "basic_engine", "opencode_binary",
         *_MODEL_PROFILE_KEYS,
     ):
         if key in current:
@@ -470,13 +471,15 @@ def ensure_workspace(client: legacy.Client, config: dict[str, Any], project_path
             desktop_target = client.request("POST", "/v1/targets", {"name": desktop_name, "kind": "desktop", "config": _desktop_config(platform, project_path)})
     workspace_response = client.request("GET", "/v1/workspaces")
     config["active_database_mode"] = workspace_response.get("database_mode")
+    config["active_agent_engine"] = workspace_response.get("agent_engine")
     workspaces = workspace_response.get("items", [])
     workspace = _named(workspaces, workspace_name)
     if workspace is None:
         workspace = client.request("POST", "/v1/workspaces", {"name": workspace_name, "data_target_id": None, "system_target_id": system_target["id"], "desktop_target_id": desktop_target["id"] if desktop_target else None})
     if previous_workspace and previous_workspace != str(workspace["id"]):
-        config.pop("conversation_id", None)
-        config.pop("last_run_id", None)
+        if config["active_agent_engine"] != "opencode" or config.get("workspace_name") != workspace_name:
+            config.pop("conversation_id", None)
+            config.pop("last_run_id", None)
         config.pop("memory_scanned_workspace", None)
     config.update({"workspace": workspace["id"], "workspace_name": workspace_name, "mode": "auto", "actor": config.get("actor") or getpass.getuser(), "project_path": str(project_path), "platform": platform, "system_target": system_target["id"], "desktop_target": desktop_target["id"] if desktop_target else None})
     _save(config)

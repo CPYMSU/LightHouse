@@ -65,6 +65,8 @@ def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
             "/init desktop  Use your Desktop as the workspace\n"
             "/view simple|detailed  Choose the display\n"
             "/status  Check LightHouse\n"
+            "/resume [ID]  Reopen a run\n"
+            "/interrupt [ID]  Stop an OpenCode run\n"
             "/login  Choose a model provider and model\n"
             "/model-key  Replace the model API key\n"
             "/database  Check PostgreSQL setup\n"
@@ -467,6 +469,22 @@ def interactive() -> int:
                 _observe_command("status", config=config, ui=ui)
                 _intensity_command("status", config=config, ui=ui)
             base.doctor(ui=ui)
+        elif line.split(maxsplit=1)[0] in {"/resume", "/interrupt"}:
+            command, _, requested = line.partition(" ")
+            run_id = requested.strip() or str(config.get("last_run_id") or "")
+            if not run_id:
+                ui.notice("Run", "Enter a Run ID.", tone="amber")
+                continue
+            actor = str(config.get("actor") or getpass.getuser())
+            try:
+                if command == "/interrupt":
+                    snapshot = client.request("POST", f"/v1/agent/runs/{run_id}/interrupt", {"actor": actor})
+                    ui.final(snapshot)
+                else:
+                    snapshot = client.request("GET", f"/v1/agent/runs/{run_id}")
+                    durable._drive_run(client, snapshot, actor=actor, ui=ui, auto_mode_available=auto_mode_enabled(config))
+            except legacy.CLIError as exc:
+                ui.error(str(exc))
         elif line == "/agents":
             _show_agents(client, config, ui)
         elif line == "/tokens":

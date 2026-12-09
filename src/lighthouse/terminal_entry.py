@@ -24,6 +24,7 @@ def _redraw(
             project=str(config.get("project_path") or os.getcwd()),
             version=__version__,
             basic=config.get("active_database_mode") == "basic",
+            opencode=config.get("active_agent_engine") == "opencode",
         )
         return
     auto_available = bool(config.get("auto_mode", True))

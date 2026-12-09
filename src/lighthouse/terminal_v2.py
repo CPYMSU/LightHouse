@@ -130,11 +130,25 @@ def _drive_run(
         if status == "awaiting_confirmation":
             pending = snapshot.get("pending_operation") or {}
             ui.confirmation(pending)
+            engine_pending = pending.get("engine") == "opencode"
+            can_auto = auto_mode_available and (not engine_pending or bool(pending.get("auto_available")))
             chooser = getattr(ui, "permission_choice", None)
             if callable(chooser):
-                choice = chooser(auto_available=auto_mode_available)
+                choice = chooser(auto_available=can_auto)
             else:
                 choice = "once" if ui.confirm() else "deny"
+            operation_id = str(((pending.get("operation") or {}).get("id")) or "")
+            if engine_pending:
+                try:
+                    snapshot = client.request(
+                        "POST",
+                        f"/v1/agent/runs/{run_id}/permission",
+                        {"actor": actor, "request_id": operation_id, "decision": "reject" if choice == "deny" else choice},
+                    )
+                except legacy.CLIError as exc:
+                    ui.notice("Approval could not be verified", f"Run {run_id}: {exc}", tone="amber")
+                    return snapshot
+                continue
             if choice == "deny":
                 ui.notice(
                     "PAUSED",
@@ -142,7 +156,6 @@ def _drive_run(
                     tone="amber",
                 )
                 return snapshot
-            operation_id = str(((pending.get("operation") or {}).get("id")) or "")
             if choice == "auto":
                 previous_step_count = len(snapshot.get("steps") or [])
                 try:
