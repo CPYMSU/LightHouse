@@ -29,6 +29,10 @@ Background intelligence
   -> cached Context and project distillation
 ```
 
+## Unified Runtime foundation
+
+The [Unified Runtime contract](docs/UNIFIED_RUNTIME.md) describes the common lifecycle, composed services, authority and evidence migration. Use the authenticated `/v1/admin/runtime` API to inspect services and storage guarantees. Basic and PostgreSQL deployments have different persistence capabilities.
+
 ## Coding production line
 
 The planned native coding runtime is documented in the

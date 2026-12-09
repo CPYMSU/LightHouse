@@ -80,6 +80,10 @@ def create_app(
             raise HTTPException(status_code=409, detail="Massive Build is not configured")
         return massive_build
 
+    @app.get("/v1/admin/runtime", dependencies=[Depends(require_operator)])
+    def runtime_contract() -> dict[str, Any]:
+        return app.state.runtime_coordinator.capabilities(settings)
+
     @app.get("/v1/admin/engine", dependencies=[Depends(require_operator)])
     def engine_status() -> dict[str, Any]:
         return {

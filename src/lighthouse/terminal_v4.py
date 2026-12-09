@@ -302,6 +302,7 @@ def run_task(
         raise legacy.CLIError("task cannot be empty")
     if config is None:
         _path, config = base._config()
+    new_conversation = new_conversation or bool(config.get("new_conversation_pending"))
     selected_intensity = normalize_intensity(intensity or work_intensity(config))
     policy = resolve_intensity(selected_intensity)
     if ui is None or not hasattr(ui, "set_observe_mode"):
@@ -345,6 +346,7 @@ def run_task(
     conversation = snapshot.get("conversation") if isinstance(snapshot.get("conversation"), dict) else {}
     if conversation.get("id"):
         config["conversation_id"] = conversation["id"]
+        config.pop("new_conversation_pending", None)
     base._save(config)
     snapshot = durable._drive_run(
         client,
@@ -454,6 +456,7 @@ def interactive() -> int:
         elif line == "/new":
             config.pop("conversation_id", None)
             config.pop("last_run_id", None)
+            config["new_conversation_pending"] = True
             ui.notice(
                 "NEW CONVERSATION",
                 "The next task starts a new conversation while retaining indexed long-term memory.",
@@ -494,6 +497,7 @@ def interactive() -> int:
                         conversation_id = (snapshot.get("conversation") or {}).get("id")
                         if conversation_id:
                             config["conversation_id"] = conversation_id
+                            config.pop("new_conversation_pending", None)
                         else:
                             config.pop("conversation_id", None)
             except legacy.CLIError as exc:
