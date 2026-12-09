@@ -22,9 +22,10 @@ Copyright 2025 OpenAI
 
 ## OpenCode
 
-`lh engine install` downloads the official OpenCode v2.5.0 executable and verifies
-the platform archive before installation. The executable runs as a separate
-local process. OpenCode is distributed under the MIT license.
+The Windows installer and `lh engine install` download the official OpenCode
+v2.5.0 executable and verify the platform archive before installation. The
+executable runs as a separate local process. OpenCode is distributed under the
+MIT license.
 
 [Source and license](https://github.com/anomalyco/opencode/blob/e6b216fd824d02493c7696e0dd012ddead3e6135/LICENSE) ·
 [Pinned upstream release](https://github.com/anomalyco/opencode/releases/tag/v2.5.0)

@@ -327,7 +327,7 @@ class AgentRuntime:
             run = self.repository.get_agent_run(run_id)
 
         message = f"Agent reached the maximum of {run.max_steps} model steps"
-        successful = self._successful_observations(run_id)
+        successful = self._verified_actions(run_id)
         status = AgentRunStatus.PARTIALLY_COMPLETED if successful else AgentRunStatus.FAILED
         self.repository.append_agent_step(
             run_id,
@@ -357,9 +357,9 @@ class AgentRuntime:
             "provider_error",
             {"error": str(exc), "error_type": type(exc).__name__},
         )
-        successful = self._successful_observations(run_id)
+        successful = self._verified_actions(run_id)
         if successful:
-            warning = f"Model provider failed after a verified operation: {exc}"
+            warning = f"Model provider failed before confirming the full task: {exc}"
             self.repository.append_agent_step(
                 run_id,
                 "run_warning",
@@ -367,11 +367,11 @@ class AgentRuntime:
             )
             self.repository.update_agent_run(
                 run_id,
-                status=AgentRunStatus.COMPLETED_WITH_WARNING,
+                status=AgentRunStatus.PARTIALLY_COMPLETED,
                 final_message=self._receipt_fallback(successful, warning),
                 execution_status="succeeded",
                 response_status="provider_failed",
-                goal_status="substantially_completed",
+                goal_status="partially_completed",
                 warning=warning,
                 pending_operation_id=None,
                 auto_confirm=False,
@@ -542,6 +542,27 @@ class AgentRuntime:
                 values.append(payload)
         return values
 
+    def _verified_actions(self, run_id: str) -> list[dict[str, Any]]:
+        action_names = {
+            capability.tool_name
+            for capability in self.kernel.registry.list()
+            if capability.writes or capability.tool_name in {"desktop.file.open.v1", "desktop.browser.open_url.v1"}
+        }
+        actions = []
+        for observation in self._successful_observations(run_id):
+            name = observation.get("capability")
+            if name not in action_names:
+                continue
+            if name == "system.file.patch.v1":
+                try:
+                    operation = self.kernel.repository.get_operation(observation["operation_id"])
+                except KeyError:
+                    continue
+                if operation.envelope.get("arguments", {}).get("check"):
+                    continue
+            actions.append(observation)
+        return actions
+
     @staticmethod
     def _receipt_fallback(observations: list[dict[str, Any]], warning: str) -> str:
         latest = observations[-1] if observations else {}
@@ -554,10 +575,7 @@ class AgentRuntime:
             or latest.get("capability")
             or "the requested operation"
         )
-        return (
-            f"Verified operation completed successfully: {subject}. "
-            f"{warning} The successful Receipt remains authoritative."
-        )
+        return f"{warning} The last verified operation was {subject}."
 
     @staticmethod
     def _operation_observation(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -605,8 +623,11 @@ class AgentRuntime:
             "desktop.file.open.v1 with the path established by the conversation or a successful "
             "file operation when a Desktop target is available. After changing code, inspect git diff in a "
             "Git repository or verify the written files directly, and run relevant tests "
-            "before final. Never claim success without a successful operation "
-            "Receipt. A write may pause for permission; do not work around that boundary. "
+            "before final. Verify each claimed action against its own successful receipt. "
+            "A receipt for project inspection only verifies the inspection. A write may pause "
+            "for permission; do not work around that boundary. "
+            'If you need the user to choose or supply information before acting, use "ask" '
+            'with a specific question so the same run can continue after the answer. '
             "Return exactly one JSON object and no prose. Standard decision objects are: "
             '{"kind":"tool","capability":"exact.name","arguments":{},"reason":"brief"}, '
             '{"kind":"final","message":"verified result","reason":"brief"}, or '

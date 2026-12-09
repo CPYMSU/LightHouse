@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from lighthouse import __version__
+
 
 def _database_installer() -> str:
     return Path("install-windows-database.ps1").read_text(encoding="utf-8")
@@ -73,7 +75,7 @@ def test_windows_public_bootstrap_refreshes_staged_helpers_without_version_drift
         script,
     )
     assert len(helper_urls) == 2
-    assert {version for version, _revision in helper_urls} == {"1.8.0"}
+    assert {version for version, _revision in helper_urls} == {__version__}
     revisions = {revision for _version, revision in helper_urls}
     assert len(revisions) == 1
     assert next(iter(revisions)).strip()

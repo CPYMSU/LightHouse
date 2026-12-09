@@ -255,6 +255,10 @@ $previousInstallRoot = $env:LIGHTHOUSE_HOME
 try {
     $env:LIGHTHOUSE_CONFIG = $ConfigFile
     $env:LIGHTHOUSE_HOME = $InstallRoot
+    & $VenvPython -m lighthouse.opencode_install --prepare-windows
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning 'OpenCode setup could not finish. LightHouse will start with the available Basic engine. Run the same Windows installer to retry.'
+    }
     & $VenvPython -c "from lighthouse.instances import ensure_default_instance; ensure_default_instance()"
     if ($LASTEXITCODE -ne 0) { Fail 'failed to register the default LightHouse instance' }
 }

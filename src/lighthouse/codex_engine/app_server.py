@@ -12,6 +12,7 @@ from threading import Event, Lock, Thread
 import time
 from typing import Any, Callable, Protocol
 
+from .. import __version__
 from .protocol import (
     CodexProtocolError,
     is_notification,
@@ -176,7 +177,7 @@ class CodexAppServerClient:
         cwd: str | None = None,
         request_timeout: float = 120.0,
         client_name: str = "lighthouse",
-        client_version: str = "1.8.0",
+        client_version: str = __version__,
         experimental_api: bool = True,
     ):
         self.transport = transport or ProcessJsonLineTransport(binary=binary, cwd=cwd)

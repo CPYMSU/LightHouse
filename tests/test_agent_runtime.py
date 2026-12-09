@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import pytest
+
 from lighthouse.agent import AgentRuntime
 from lighthouse.agent_adapter import AgentRepositoryAdapter
 from lighthouse.agent_store import InMemoryAgentStore
-from lighthouse.capabilities import CapabilityRegistry
+from lighthouse.capabilities import DEFAULT_CAPABILITIES, CapabilityRegistry
+from lighthouse.executors.project_file import ProjectFileExecutor
+from lighthouse.extra_capabilities import SYSTEM_TYPED_CAPABILITIES
 from lighthouse.kernel import OperationKernel
 from lighthouse.models import (
     AgentRunStatus,
@@ -52,12 +56,12 @@ class FakeExecutor:
         )
 
 
-def runtime(decisions):
+def runtime(decisions, *, cwd="/project"):
     repository = InMemoryRepository()
     system_target = repository.create_target(
         name="server",
         kind=TargetKind.SYSTEM,
-        config={"transport": "local", "default_cwd": "/project"},
+        config={"transport": "local", "default_cwd": str(cwd), "allowed_roots": [str(cwd)]},
     )
     workspace = repository.create_workspace(
         name="project",
@@ -67,8 +71,8 @@ def runtime(decisions):
     executor = FakeExecutor()
     kernel = OperationKernel(
         repository,
-        CapabilityRegistry(),
-        {"system": executor, "postgres": executor},
+        CapabilityRegistry((*DEFAULT_CAPABILITIES, *SYSTEM_TYPED_CAPABILITIES)),
+        {"system": executor, "postgres": executor, "project_file": ProjectFileExecutor()},
     )
     provider = SequenceProvider(decisions)
     return (
@@ -176,27 +180,69 @@ def test_auto_is_granted_at_first_permission_and_reused_for_compatible_operation
     assert confirmations[0]["scope"]["allowed_capabilities"] == ["system.test.run.v1"]
 
 
-def test_provider_failure_after_successful_receipt_becomes_warning_not_failure():
-    agent, _kernel, _repository, workspace, _executor, _provider = runtime(
+@pytest.mark.parametrize(("capability", "arguments"), [
+    ("system.project.context.v1", {}),
+    ("system.file.read.v1", {"path": "AGENTS.md"}),
+    ("system.file.patch.v1", {"patch": "test dry run", "check": True}),
+])
+def test_provider_failure_after_inspection_does_not_report_file_creation(tmp_path, capability, arguments):
+    provider_error = ConnectionError("SSL UNEXPECTED_EOF_WHILE_READING")
+    agent, kernel, _repository, workspace, _executor, _provider = runtime(
         [
-            AgentDecision(
-                kind="tool",
-                capability="system.git.status.v1",
-                arguments={},
-                reason="inspect",
-            ),
-            ConnectionError("Server disconnected without sending a response."),
-        ]
+            AgentDecision(kind="tool", capability=capability, arguments=arguments, reason="inspect"),
+            provider_error,
+        ],
+        cwd=tmp_path,
     )
-    result = agent.start(
-        task="Inspect then explain",
+    result = agent.start(task="Create report.html", workspace_id=workspace.id, actor="adsin")
+    if capability == "system.file.patch.v1":
+        assert result["run"]["status"] == AgentRunStatus.AWAITING_CONFIRMATION.value
+        kernel.confirm(result["run"]["pending_operation_id"], actor="adsin")
+        result = agent.advance(result["run"]["id"])
+
+    assert result["run"]["status"] == AgentRunStatus.FAILED.value
+    assert result["run"]["execution_status"] == "not_completed"
+    assert result["run"]["response_status"] == "provider_failed"
+    assert result["run"]["goal_status"] == "not_completed"
+    assert result["run"]["final_message"] == f"Model provider failed: {provider_error}"
+    receipt = next(step["payload"] for step in result["steps"] if step["kind"] == "observation")
+    assert receipt["capability"] == capability and receipt["receipt"]["ok"] is True
+    assert not (tmp_path / "report.html").exists()
+
+
+def test_provider_failure_after_a_verified_write_reports_only_partial_completion(tmp_path):
+    output = tmp_path / "report.html"
+    content = "<p>Report</p>"
+    provider_error = ConnectionError("Server disconnected without sending a response.")
+    agent, kernel, _repository, workspace, _executor, _provider = runtime(
+        [
+            AgentDecision(kind="tool", capability="system.file.write.v1", arguments={
+                "path": output.name, "content": content,
+            }, reason="create requested file"),
+            AgentDecision(kind="tool", capability="system.project.context.v1", arguments={}, reason="inspect"),
+            provider_error,
+        ],
+        cwd=tmp_path,
+    )
+    pending = agent.start(
+        task="Create report.html and then publish it",
         workspace_id=workspace.id,
         actor="adsin",
     )
-    assert result["run"]["status"] == AgentRunStatus.COMPLETED_WITH_WARNING.value
+    assert pending["run"]["status"] == AgentRunStatus.AWAITING_CONFIRMATION.value
+    assert not output.exists()
+    kernel.confirm(pending["run"]["pending_operation_id"], actor="adsin")
+    result = agent.advance(pending["run"]["id"])
+
+    assert output.read_text(encoding="utf-8") == content
+    assert result["run"]["status"] == AgentRunStatus.PARTIALLY_COMPLETED.value
     assert result["run"]["execution_status"] == "succeeded"
     assert result["run"]["response_status"] == "provider_failed"
-    assert "successful Receipt remains authoritative" in result["run"]["final_message"]
+    assert result["run"]["goal_status"] == "partially_completed"
+    assert result["run"]["final_message"] == (
+        f"Model provider failed before confirming the full task: {provider_error} "
+        f"The last verified operation was {output}."
+    )
 
 
 def test_agent_can_request_and_receive_user_input():

@@ -7,8 +7,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # Installs and upgrades start the application and API in basic mode.
-$ApplicationCoreUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-core.ps1?v=1.8.0&rev=guided-model-1'
-$ServiceInstallerUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-service.ps1?v=1.8.0&rev=guided-model-1'
+$ApplicationCoreUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-core.ps1?v=1.9.0&rev=windows-opencode-1'
+$ServiceInstallerUrl = 'https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows-service.ps1?v=1.9.0&rev=windows-opencode-1'
 
 if ($env:LIGHTHOUSE_BOOTSTRAP_VALIDATE -eq '1') {
     Write-Output 'LightHouse Windows bootstrap OK'
@@ -111,7 +111,6 @@ try {
     Sync-LightHouseCommandPath
     Write-Host 'LightHouse is ready. Run: lh' -ForegroundColor Green
     Write-Host 'Choose an AI provider and model with lh login.'
-    Write-Host 'To try the OpenCode engine after login, run lh engine install.'
     Write-Host 'Database options: lh database status'
 }
 finally {

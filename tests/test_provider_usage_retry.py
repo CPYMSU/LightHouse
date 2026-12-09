@@ -1,8 +1,75 @@
 from __future__ import annotations
 
-import httpx
+import json
+import ssl
 
-from lighthouse.provider import OpenAICompatibleProvider
+import httpx
+import pytest
+
+from lighthouse.intensity_provider import IntensityAwareAgentBusProvider
+from lighthouse.provider import ModelConnectionError, OpenAICompatibleProvider
+
+
+@pytest.mark.parametrize("provider_type", [OpenAICompatibleProvider, IntensityAwareAgentBusProvider])
+def test_provider_retries_raw_tls_eof_and_reports_a_bounded_failure(provider_type, monkeypatch):
+    attempts = []
+    monkeypatch.setattr("lighthouse.provider.time.sleep", lambda _: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.method)
+        raise ssl.SSLEOFError("UNEXPECTED_EOF_WHILE_READING")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = provider_type(
+            base_url="https://model.example/v1",
+            api_key="test-key",
+            model="test-model",
+            client=client,
+            transport_retries=2,
+        )
+        with pytest.raises(ModelConnectionError, match="interrupted after 3 attempts"):
+            provider.decide(system_prompt="Decide.", state={})
+    assert attempts == ["POST", "POST", "POST"]
+
+
+def test_provider_does_not_retry_an_invalid_tls_certificate(monkeypatch):
+    attempts = []
+    monkeypatch.setattr("lighthouse.provider.time.sleep", lambda _: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.method)
+        raise httpx.ConnectError("CERTIFICATE_VERIFY_FAILED", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            base_url="https://model.example/v1", api_key="test-key", model="test-model", client=client,
+            transport_retries=2,
+        )
+        with pytest.raises(ModelConnectionError, match="Could not verify the HTTPS certificate"):
+            provider.decide(system_prompt="Decide.", state={})
+    assert attempts == ["POST"]
+
+
+def test_intensity_fallback_still_retries_a_disconnected_model_request(monkeypatch):
+    attempts = []
+    monkeypatch.setattr("lighthouse.provider.time.sleep", lambda _: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(json.loads(request.content).get("reasoning_effort"))
+        if len(attempts) == 1:
+            return httpx.Response(400)
+        if len(attempts) == 2:
+            raise httpx.ConnectError("connection closed", request=request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"kind":"final","message":"done"}'}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = IntensityAwareAgentBusProvider(
+            base_url="https://model.example/v1", api_key="test-key", model="test-model", client=client,
+            transport_retries=1,
+        )
+        decision = provider.decide(system_prompt="Decide.", state={"work_intensity": {"reasoning_effort": "high"}})
+    assert decision.message == "done"
+    assert attempts == ["high", None, None]
 
 
 def test_provider_retries_transport_failure_and_records_exact_usage():
