@@ -318,6 +318,11 @@ Useful commands:
 /exit
 ```
 
+To replace the saved model API key, run `lh model-key` or type `/model-key`
+in LightHouse. The prompt shows asterisks as you type or paste the key. Press
+Enter to save or Ctrl+C to cancel. Use `lh login` to change the model API URL
+or model name.
+
 The filesystem and PostgreSQL remain sources of truth. Memory, indexes, Agent results,
 neuron state and project knowledge improve relevance and speed but cannot expand
 Target authority.

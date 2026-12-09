@@ -270,11 +270,7 @@ class OpenAICompatibleProvider:
                 if response.status_code >= 500 and attempt < self.transport_retries:
                     time.sleep(0.25 * (attempt + 1))
                     continue
-                if response.is_error:
-                    raise RuntimeError(
-                        f"model request failed with HTTP {response.status_code}: "
-                        f"{response.text[:4000]}"
-                    )
+                self._raise_for_model_error(response)
                 break
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_error = exc
@@ -301,6 +297,21 @@ class OpenAICompatibleProvider:
             return json.loads(text)
         except json.JSONDecodeError as exc:
             raise AgentProtocolError("model response is not valid JSON") from exc
+
+    @staticmethod
+    def _raise_for_model_error(response: httpx.Response) -> None:
+        if response.status_code == 401:
+            raise RuntimeError(
+                "The model provider rejected authentication (HTTP 401). "
+                "Run `lh model-key` or type `/model-key` in LightHouse to replace your saved API key. "
+                "If you supply your key through LIGHTHOUSE_MODEL_API_KEY, update that environment variable. "
+                "Run `lh login` to change the model API URL or model name."
+            )
+        if response.is_error:
+            raise RuntimeError(
+                f"model request failed with HTTP {response.status_code}: "
+                f"{response.text[:4000]}"
+            )
 
     def _record_usage(
         self,
