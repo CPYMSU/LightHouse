@@ -364,9 +364,15 @@ def build_brain(settings: Settings, kernel: OperationKernel) -> AgentRuntime:
     else:
         provider = DisabledProvider()
     if not settings.database_url:
-        return BasicAgentRuntime(
+        native_runtime = BasicAgentRuntime(
             AgentRepositoryAdapter(InMemoryAgentStore(), kernel.repository), kernel, provider, settings
         )
+        if settings.basic_engine == "opencode":
+            from .opencode_runtime import OpenCodeAgentRuntime
+            from .opencode_service import OpenCodeService
+
+            return OpenCodeAgentRuntime(native_runtime, OpenCodeService(settings))
+        return native_runtime
     state_repository = AgentRepositoryAdapter(
         PostgresAgentStore(settings.database_url),
         kernel.repository,

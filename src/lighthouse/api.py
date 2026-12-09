@@ -135,6 +135,9 @@ def create_app(
         worker = getattr(agent_runtime, "background_worker", None)
         if worker is not None:
             worker.stop()
+        shutdown = getattr(agent_runtime, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
 
     @app.exception_handler(KeyError)
     async def key_error(_request, exc: KeyError):
@@ -229,7 +232,12 @@ def create_app(
     @app.get("/v1/workspaces", dependencies=[Depends(require_operator)])
     def list_workspaces() -> dict[str, Any]:
         items = [_workspace_dict(item) for item in repository.list_workspaces()]
-        return {"items": items, "count": len(items), "database_mode": settings.database_mode}
+        return {
+            "items": items,
+            "count": len(items),
+            "database_mode": settings.database_mode,
+            "agent_engine": settings.basic_engine if not settings.database_url else "native",
+        }
 
     @app.post("/v1/operations", dependencies=[Depends(require_operator)])
     def create_operation(payload: OperationCreate) -> dict[str, Any]:
@@ -301,7 +309,7 @@ def create_app(
         if run_scheduler is None:
             conversation = (
                 {"conversation_id": payload.conversation_id, "new_conversation": payload.new_conversation}
-                if isinstance(agent_runtime, BasicAgentRuntime)
+                if isinstance(agent_runtime, BasicAgentRuntime) or getattr(agent_runtime, "supports_conversations", False)
                 else {}
             )
             return agent_runtime.start(

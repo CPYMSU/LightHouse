@@ -26,6 +26,11 @@ class _AutoAuthorizeRequest(_ActorRequest):
     background: bool = True
 
 
+class _EnginePermissionRequest(_ActorRequest):
+    request_id: str = Field(min_length=1, max_length=256)
+    decision: Literal["once", "auto", "reject"]
+
+
 class _DirectionRequest(_ActorRequest):
     message: str = Field(min_length=1, max_length=20000)
 
@@ -73,11 +78,48 @@ def create_app(
             raise HTTPException(status_code=409, detail="Massive Build is not configured")
         return massive_build
 
+    @app.get("/v1/admin/engine", dependencies=[Depends(require_operator)])
+    def engine_status() -> dict[str, Any]:
+        return {
+            "engine": settings.basic_engine if not settings.database_url else "native",
+            "database_mode": settings.database_mode,
+            "model_configured": bool(settings.model and settings.model_base_url and settings.model_api_key),
+        }
+
+    @app.post("/v1/admin/engine/probe", dependencies=[Depends(require_operator)])
+    def probe_engine() -> dict[str, Any]:
+        status = engine_status()
+        if status["engine"] == "opencode":
+            from .opencode_client import OpenCodeClientError
+            from .opencode_service import OpenCodeServiceError
+
+            try:
+                agent_runtime.service.client().health()
+            except (OpenCodeServiceError, OpenCodeClientError) as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from None
+        return {**status, "ready": True}
+
+    @app.post("/v1/agent/runs/{run_id}/permission", dependencies=[Depends(require_operator)])
+    def reply_engine_permission(run_id: str, payload: _EnginePermissionRequest) -> dict[str, Any]:
+        reply = getattr(agent_runtime, "reply_permission", None)
+        if not callable(reply):
+            raise HTTPException(status_code=409, detail="This engine uses LightHouse operation approvals")
+        return reply(run_id, actor=payload.actor, request_id=payload.request_id, decision=payload.decision)
+
+    @app.post("/v1/agent/runs/{run_id}/interrupt", dependencies=[Depends(require_operator)])
+    def interrupt_run(run_id: str, payload: _ActorRequest) -> dict[str, Any]:
+        interrupt = getattr(agent_runtime, "interrupt", None)
+        if not callable(interrupt):
+            raise HTTPException(status_code=409, detail="This engine does not support interrupting an active run")
+        return interrupt(run_id, actor=payload.actor)
+
     @app.post(
         "/v1/agent/runs/{run_id}/auto-authorize",
         dependencies=[Depends(require_operator)],
     )
     def auto_authorize_run(run_id: str, payload: _AutoAuthorizeRequest) -> dict[str, Any]:
+        if callable(getattr(agent_runtime, "reply_permission", None)) and agent_runtime.snapshot(run_id).get("engine") == "opencode":
+            raise HTTPException(status_code=409, detail="Confirm the displayed request through the engine permission endpoint")
         if not payload.background:
             return agent_runtime.authorize_auto(run_id, actor=payload.actor)
 

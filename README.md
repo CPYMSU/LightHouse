@@ -300,6 +300,24 @@ prompt or reuse from the operating system's secret store.
 Use `lh model-key` or `/model-key` to replace the selected provider's key, or
 open the guided setup again to change providers or models.
 
+### OpenCode engine preview
+
+After `lh login`, run `lh engine install` on the default Windows or macOS Basic
+installation. LightHouse downloads and verifies the pinned OpenCode release,
+starts a private loopback service, and keeps the existing `lh` terminal.
+Use `lh engine probe` to check startup or `lh engine disable` to switch back.
+An existing OpenCode v2.5.0 executable can be selected with
+`lh engine enable --binary PATH`.
+
+OpenCode reuses your selected Chat Completions model. It keeps its conversations
+and run checkpoints on disk without a PostgreSQL service. `/resume [ID]` reopens a
+run, and `/interrupt [ID]` requests that the active OpenCode turn stop. The engine
+asks before editing files or running a shell command. Shell approval covers the
+displayed command once and runs it under your OS account. Use `/init desktop` to
+select the verified Desktop folder before creating or editing files there.
+
+[Engine design](docs/AGENT_ENGINE_DESIGN.md) · [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.5.0)
+
 ## Use
 
 ```text

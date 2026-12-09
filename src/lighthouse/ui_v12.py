@@ -56,8 +56,10 @@ class ObservatoryTerminal(SwissTerminal):
         self.observe_mode = "balanced"
         self.set_observe_mode(observe_mode, announce=False)
 
-    def compact_header(self, project: str, version: str, *, basic: bool = False) -> None:
+    def compact_header(self, project: str, version: str, *, basic: bool = False, opencode: bool = False) -> None:
         metadata = f" {version}" + (" · Basic mode" if basic else "")
+        if opencode:
+            metadata += " · OpenCode"
         self.console.print(Text.assemble(
             ("╲◆╱", f"bold {AMBER}"), ("  LightHouse", f"bold {PAPER}"), (metadata, INK_3),
         ))
@@ -145,6 +147,22 @@ class ObservatoryTerminal(SwissTerminal):
         seen: set[tuple[Any, ...]] | None = None,
     ) -> set[tuple[Any, ...]]:
         seen = set() if seen is None else set(seen)
+        if snapshot.get("engine") == "opencode" and self.observe_mode != "off":
+            for tool in snapshot.get("engine_tools") or []:
+                status = str(tool.get("status") or "")
+                if status not in {"running", "completed", "error"}:
+                    continue
+                code = tool.get("exit_code")
+                key = ("opencode_tool", tool.get("id"), status, code)
+                if key in seen:
+                    continue
+                seen.add(key)
+                failed = status == "error" or isinstance(code, int) and code != 0
+                name = str(tool.get("tool") or "Tool").replace("_", " ")
+                message = f"{name} · {'failed' if failed else status}"
+                if isinstance(code, int):
+                    message += f" (exit {code})"
+                self.console.print(Text(message, style=AMBER if failed else INK_3))
         if self.compact:
             run = snapshot.get("run") or {}
             working_run = str(run.get("id") or "") if run.get("status") in {"created", "running"} else None
@@ -527,21 +545,27 @@ class ObservatoryTerminal(SwissTerminal):
         agents = snapshot.get("agent_observatory") or {}
         usage = snapshot.get("token_usage") or {}
         turn = usage.get("turn") if isinstance(usage, dict) else {}
+        engine_tools = snapshot.get("engine_tools")
+        if isinstance(engine_tools, list):
+            shell_checks = sum(isinstance(item.get("exit_code"), int) for item in engine_tools)
+            metrics = f"TOOLS {len(engine_tools)}    SHELL RESULTS {shell_checks}"
+        else:
+            metrics = (
+                f"FILES {len(active.get('changed_files') or [])} CHANGED    "
+                f"AGENTS {int(agents.get('total') or 0)} USED    "
+                f"TOKENS {self._compact_number((turn or {}).get('total_tokens'))} THIS TURN"
+            )
         body.extend(
             [
                 Text(""),
-                Text(
-                    f"FILES {len(active.get('changed_files') or [])} CHANGED    "
-                    f"AGENTS {int(agents.get('total') or 0)} USED    "
-                    f"TOKENS {self._compact_number((turn or {}).get('total_tokens'))} THIS TURN",
-                    style=INK_2,
-                ),
+                Text(metrics, style=INK_2),
             ]
         )
+        result_source = "OPENCODE" if snapshot.get("engine") == "opencode" else "RECEIPT-BACKED"
         self.console.print(
             Panel(
                 Group(*body),
-                title=Text(f"{status} / RECEIPT-BACKED", style=f"bold {tone}"),
+                title=Text(f"{status} / {result_source}", style=f"bold {tone}"),
                 border_style=tone,
                 box=box.SQUARE,
                 padding=(1, 2),

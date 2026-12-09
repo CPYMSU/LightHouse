@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 from . import terminal as base_terminal
@@ -20,6 +21,7 @@ from .instances import (
     start_instance,
     stop_instance,
 )
+from .opencode_install import OpenCodeInstallError, install_opencode, managed_opencode_path
 from .warehouse_federation import (
     WarehouseFederationError,
     disable_warehouse_federation,
@@ -70,6 +72,65 @@ def _database(argv: list[str]) -> int:
         return _print_json(install_database(external=args.external, existing=args.existing))
     _, config = base_terminal._config()
     return _print_json(base_terminal._client(config).request("GET", "/v1/admin/database"))
+
+
+def _engine(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="lh engine", description="Configure the Basic mode execution engine")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="display the active engine and model setup")
+    commands.add_parser("probe", help="check that the active engine can start")
+    commands.add_parser("install", help="download and enable the verified OpenCode release")
+    enable = commands.add_parser("enable", help="enable a local OpenCode executable")
+    enable.add_argument("--binary")
+    commands.add_parser("disable", help="switch back to the native LightHouse engine")
+    args = parser.parse_args(argv or ["status"])
+    path, config = base_terminal._config()
+    client = base_terminal._client(config)
+    if args.command == "status":
+        return _print_json(client.request("GET", "/v1/admin/engine"))
+    if args.command == "probe":
+        return _print_json(client.request("POST", "/v1/admin/engine/probe", {}))
+    if sys.platform not in {"win32", "darwin"}:
+        raise CLIError("Set LIGHTHOUSE_BASIC_ENGINE and LIGHTHOUSE_OPENCODE_BINARY in the service environment, then restart it.")
+    base_terminal._require_default_model_installation(config, "lh engine")
+    status = client.request("GET", "/v1/admin/engine")
+    engine = "native" if args.command == "disable" else "opencode"
+    updated = {**config, "basic_engine": engine}
+    if engine == "opencode":
+        if status["database_mode"] != "basic":
+            raise CLIError("OpenCode currently runs in Basic mode. Start a Basic instance before enabling it.")
+        if not status["model_configured"]:
+            raise CLIError("Run lh login to configure a model before enabling OpenCode.")
+        if args.command == "install":
+            print("Downloading and verifying the OpenCode release.", file=sys.stderr)
+            binary = install_opencode()
+        else:
+            managed_binary = managed_opencode_path()
+            selected = args.binary or (str(managed_binary) if managed_binary.is_file() else "opencode")
+            located = shutil.which(selected)
+            if not located:
+                raise CLIError("OpenCode is unavailable. Run lh engine install or supply an executable with --binary.")
+            binary = Path(located).resolve()
+        updated["opencode_binary"] = str(binary)
+
+    base_terminal.legacy.save_config(path, updated)
+    try:
+        base_terminal._restart_background_service()
+        result = client.request("POST", "/v1/admin/engine/probe", {})
+        if result.get("engine") != engine:
+            raise CLIError("The service environment overrides the selected engine.")
+    except (CLIError, OSError, ValueError, KeyboardInterrupt) as failure:
+        latest = base_terminal.legacy.load_config(path)
+        for name in ("basic_engine", "opencode_binary"):
+            if latest.get(name) == updated.get(name):
+                if name in config:
+                    latest[name] = config[name]
+                else:
+                    latest.pop(name, None)
+        base_terminal.legacy.save_config(path, latest)
+        base_terminal._restart_background_service()
+        raise CLIError(f"Engine setup reverted. {failure}") from None
+    return _print_json(result)
 
 
 def _activate(config_path: Path) -> None:
@@ -131,6 +192,8 @@ def _attach(name: str, remaining: list[str]) -> int:
     _activate(config)
     if remaining[:1] == ["database"]:
         return _database(remaining[1:])
+    if remaining[:1] == ["engine"]:
+        return _engine(remaining[1:])
     return terminal_entry.main(remaining)
 
 
@@ -151,6 +214,9 @@ Code Engine:
   lh code run "TASK"                            run one Codex-compatible coding turn
   lh code interactive                           open the coding REPL
   lh code evaluate FIXTURE.json                 inspect the evaluation matrix
+  lh engine status                              show the active Basic mode engine
+  lh engine install                             install and enable OpenCode
+  lh engine disable                             restore the native Basic mode engine
 
 Database:
   lh database status                            show the active storage backend
@@ -185,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
             return code_engine_main(argv[1:])
         if first == "database":
             return _database(argv[1:])
+        if first == "engine":
+            return _engine(argv[1:])
         if first == "warehouse":
             return _warehouse(argv[1:])
         if first in {"instances", "instance-list"}:
@@ -204,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             record = start_instance(argv[1])
             return _print_json({"instance": record.public()})
         return terminal_entry.main(argv)
-    except (DatabaseSetupError, CLIError, InstanceError, WarehouseFederationError) as exc:
+    except (DatabaseSetupError, CLIError, InstanceError, OpenCodeInstallError, WarehouseFederationError) as exc:
         base_terminal.SwissTerminal().error(str(exc))
         return 2
 
