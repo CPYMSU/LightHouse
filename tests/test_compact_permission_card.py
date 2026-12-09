@@ -42,7 +42,7 @@ def test_shell_shows_the_full_command_and_only_one_copy_of_the_workspace():
     assert text.count(command) == 1
     assert text.count(project) == 1
     assert "Working folder" in text
-    assert "your account's permissions" in text
+    assert "operating-system account's permissions" in " ".join(text.split())
     assert "/auto off" in text
     for machine_label in ("opencode.shell", "operation-fixture-id", "target-fixture-id", "FROZEN ARGUMENTS"):
         assert machine_label not in text
