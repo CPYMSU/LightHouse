@@ -19,6 +19,13 @@ def _redraw(
 ) -> None:
     """Render the terminal using the installed package version."""
     ui.clear()
+    if getattr(ui, "compact", False):
+        ui.compact_header(
+            project=str(config.get("project_path") or os.getcwd()),
+            version=__version__,
+            basic=config.get("active_database_mode") == "basic",
+        )
+        return
     auto_available = bool(config.get("auto_mode", True))
     ui.masthead(
         mode=str(config.get("mode") or "auto"),

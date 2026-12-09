@@ -11,12 +11,14 @@ from . import cli as legacy
 from . import terminal as base
 from . import terminal_v2 as durable
 from .execution_observability import ExecutionObservatoryTerminal as ObservatoryTerminal
+from .instances import lighthouse_home
 from .work_intensity import normalize_intensity, resolve_intensity
 
 
 AUTO_MODE_KEY = "auto_mode"
 OBSERVE_MODE_KEY = "observe_mode"
 WORK_INTENSITY_KEY = "work_intensity"
+TERMINAL_VIEW_KEY = "terminal_view"
 _OBSERVE_MODES = {"off", "focus", "balanced", "verbose"}
 
 
@@ -28,6 +30,60 @@ def auto_mode_enabled(config: dict[str, Any]) -> bool:
 def observe_mode(config: dict[str, Any]) -> str:
     value = str(config.get(OBSERVE_MODE_KEY) or "balanced").strip().lower()
     return value if value in _OBSERVE_MODES else "balanced"
+
+
+def terminal_view(config: dict[str, Any]) -> str:
+    value = str(config.get(TERMINAL_VIEW_KEY) or "").strip().lower()
+    return "detailed" if value == "detailed" else "simple"
+
+
+def _terminal_for_config(config: dict[str, Any]) -> ObservatoryTerminal:
+    return ObservatoryTerminal(
+        observe_mode=observe_mode(config),
+        compact=terminal_view(config) == "simple",
+    )
+
+
+def _view_command(argument: str, *, config: dict[str, Any], ui: ObservatoryTerminal) -> None:
+    requested = argument.strip().lower()
+    if requested in {"simple", "detailed"}:
+        config[TERMINAL_VIEW_KEY] = requested
+        base._save(config)
+        ui.compact = requested == "simple"
+    elif requested not in {"", "status"}:
+        ui.notice("View", "Use /view simple or /view detailed.", tone="amber")
+        return
+    ui.notice("View", f"Current view is {terminal_view(config)}.", tone="cyan")
+
+
+def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
+    if compact:
+        ui.notice(
+            "Commands",
+            "/new  Start a new conversation\n"
+            "/view simple|detailed  Choose the display\n"
+            "/status  Check LightHouse\n"
+            "/model-key  Replace the model API key\n"
+            "/database  Check PostgreSQL setup\n"
+            "/exit  Close LightHouse",
+            tone="cyan",
+        )
+        return
+    ui.help()
+    ui.notice(
+        "Run commands",
+        "/view simple|detailed  Choose the display\n"
+        "/observe off|focus|balanced|verbose  Set activity detail\n"
+        "/intensity quick|balanced|advanced|extreme  Set work depth\n"
+        "/agents  Show specialist activity\n"
+        "/tokens  Show token usage\n"
+        "/cognition  Show the latest Run state\n"
+        "/steer <direction>  Give the latest Run new direction\n"
+        "/auto on|off  Enable or hide Run-wide authorization at the first action\n"
+        "/database  Check PostgreSQL setup\n"
+        "/model-key  Replace the model API key",
+        tone="cyan",
+    )
 
 
 def work_intensity(config: dict[str, Any]) -> str:
@@ -239,23 +295,25 @@ def run_task(
         _path, config = base._config()
     selected_intensity = normalize_intensity(intensity or work_intensity(config))
     policy = resolve_intensity(selected_intensity)
-    ui = ui or ObservatoryTerminal(observe_mode=observe_mode(config))
+    ui = ui or _terminal_for_config(config)
+    compact = terminal_view(config) == "simple"
     ui.set_observe_mode(observe_mode(config), announce=False)
     client = client or base._client(config)
-    with ui.busy("WORKSPACE / RESOLVE KERNELS + COGNITIVE FIELD"):
+    with ui.busy("Opening workspace" if compact else "WORKSPACE / RESOLVE KERNELS + COGNITIVE FIELD"):
         base.ensure_workspace(client, config, Path.cwd().resolve())
     durable._scan_memory(client, config, ui)
     actor = str(config.get("actor") or getpass.getuser())
-    ui.task_banner(task)
-    ui.notice(
-        "WORK INTENSITY",
-        (
-            f"{policy.name.upper()} · REASONING {policy.reasoning_effort.upper()} · "
-            f"AGENTS ADAPTIVE/{policy.parallelism_hint} · VERIFY {policy.verification_depth.upper()}"
-        ),
-        tone="cyan",
-    )
-    with ui.busy("BRAIN / START RUN"):
+    if not compact:
+        ui.task_banner(task)
+        ui.notice(
+            "WORK INTENSITY",
+            (
+                f"{policy.name.upper()} · REASONING {policy.reasoning_effort.upper()} · "
+                f"AGENTS ADAPTIVE/{policy.parallelism_hint} · VERIFY {policy.verification_depth.upper()}"
+            ),
+            tone="cyan",
+        )
+    with ui.busy("Working…" if compact else "BRAIN / START RUN"):
         snapshot = client.request(
             "POST",
             "/v1/agent/runs",
@@ -342,19 +400,20 @@ def interactive() -> int:
     if WORK_INTENSITY_KEY not in config:
         config[WORK_INTENSITY_KEY] = "balanced"
     base._save(config)
-    ui = ObservatoryTerminal(observe_mode=observe_mode(config))
+    ui = _terminal_for_config(config)
     client = base._client(config)
     current_project = Path.cwd().resolve()
-    with ui.busy("WORKSPACE / BIND SYSTEM + DESKTOP"):
+    with ui.busy("Opening workspace" if terminal_view(config) == "simple" else "WORKSPACE / BIND SYSTEM + DESKTOP"):
         base.ensure_workspace(client, config, current_project)
     durable._scan_memory(client, config, ui)
     base._redraw(ui, config)
-    if config.get("active_database_mode") == "basic":
-        ui.notice("BASIC MODE", "Runs are temporary. Open /database for PostgreSQL status and setup.", tone="cyan")
-    _auto_command("status", config=config, ui=ui)
-    _observe_command("status", config=config, ui=ui)
-    _intensity_command("status", config=config, ui=ui)
-    session = ui.session(Path.home() / ".lighthouse" / "history")
+    if terminal_view(config) == "detailed":
+        if config.get("active_database_mode") == "basic":
+            ui.notice("BASIC MODE", "Runs are temporary. Open /database for PostgreSQL status and setup.", tone="cyan")
+        _auto_command("status", config=config, ui=ui)
+        _observe_command("status", config=config, ui=ui)
+        _intensity_command("status", config=config, ui=ui)
+    session = ui.session(lighthouse_home() / "history")
     while True:
         try:
             line = ui.prompt(
@@ -372,20 +431,9 @@ def interactive() -> int:
         if line == "/clear":
             base._redraw(ui, config)
         elif line == "/help":
-            ui.help()
-            ui.notice(
-                "LIGHTHOUSE 1.5",
-                "/intensity quick|balanced|advanced|extreme — control engineering work depth\n"
-                "/observe off|focus|balanced|verbose — control cognitive display detail\n"
-                "/cognition — show the latest durable Cognitive State\n"
-                "/steer <direction> — redirect the latest active Run\n"
-                "/auto on|off — offer or hide Run-wide Auto at action time\n"
-                "/agents — show Agent count, roles, progress and Bus advice\n"
-                "/database — show PostgreSQL status and setup\n"
-                "/model-key — replace the saved model API key\n"
-                "/tokens — show Run and conversation Token receipts",
-                tone="cyan",
-            )
+            _help_command(ui, compact=terminal_view(config) == "simple")
+        elif line.split(maxsplit=1)[:1] == ["/view"]:
+            _view_command(line[len("/view"):], config=config, ui=ui)
         elif line == "/new":
             config.pop("conversation_id", None)
             config.pop("last_run_id", None)
@@ -398,10 +446,11 @@ def interactive() -> int:
         elif line == "/reindex":
             durable._scan_memory(client, config, ui, force=True)
         elif line == "/status":
-            base._redraw(ui, config)
-            _auto_command("status", config=config, ui=ui)
-            _observe_command("status", config=config, ui=ui)
-            _intensity_command("status", config=config, ui=ui)
+            if terminal_view(config) == "detailed":
+                base._redraw(ui, config)
+                _auto_command("status", config=config, ui=ui)
+                _observe_command("status", config=config, ui=ui)
+                _intensity_command("status", config=config, ui=ui)
             base.doctor(ui=ui)
         elif line == "/agents":
             _show_agents(client, config, ui)
@@ -488,17 +537,17 @@ def main(argv: list[str] | None = None) -> int:
     base.interactive = interactive
     if argv and argv[0] == "auto":
         _path, config = base._config()
-        ui = ObservatoryTerminal(observe_mode=observe_mode(config))
+        ui = _terminal_for_config(config)
         _auto_command(" ".join(argv[1:]) if len(argv) > 1 else "status", config=config, ui=ui)
         return 0
     if argv and argv[0] == "observe":
         _path, config = base._config()
-        ui = ObservatoryTerminal(observe_mode=observe_mode(config))
+        ui = _terminal_for_config(config)
         _observe_command(" ".join(argv[1:]) if len(argv) > 1 else "status", config=config, ui=ui)
         return 0
     if argv and argv[0] == "intensity":
         _path, config = base._config()
-        ui = ObservatoryTerminal(observe_mode=observe_mode(config))
+        ui = _terminal_for_config(config)
         client = base._client(config) if config.get("url") else None
         _intensity_command(
             " ".join(argv[1:]) if len(argv) > 1 else "status",
@@ -511,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(argv) < 3:
             raise legacy.CLIError('usage: lh steer <run-id> "direction"')
         _path, config = base._config()
-        ui = ObservatoryTerminal(observe_mode=observe_mode(config))
+        ui = _terminal_for_config(config)
         client = base._client(config)
         _steer_run(client, config, ui, run_id=argv[1], message=" ".join(argv[2:]))
         return 0
@@ -523,8 +572,7 @@ def main(argv: list[str] | None = None) -> int:
         task_argv = [*argv[:index], *argv[index + 2:]]
         if task_argv and task_argv[0] not in base.LEGACY_COMMANDS and not task_argv[0].startswith("-"):
             _path, config = base._config()
-            ui = ObservatoryTerminal(observe_mode=observe_mode(config))
-            return run_task(" ".join(task_argv), intensity=selected, config=config, ui=ui)
+            return run_task(" ".join(task_argv), intensity=selected, config=config)
     return durable_base_main(argv)
 
 

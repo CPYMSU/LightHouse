@@ -192,8 +192,8 @@ class AgentExecutionContextMixin:
 class ExecutionObservatoryTerminal(ObservatoryTerminal):
     """Claude-Code-style live execution stream over durable LightHouse events."""
 
-    def __init__(self, console=None, *, observe_mode: str = "balanced"):
-        super().__init__(console=console, observe_mode=observe_mode)
+    def __init__(self, console=None, *, observe_mode: str = "balanced", compact: bool = False):
+        super().__init__(console=console, observe_mode=observe_mode, compact=compact)
         self._agent_execution_seen: set[int] = set()
 
     def render_run(
@@ -203,7 +203,8 @@ class ExecutionObservatoryTerminal(ObservatoryTerminal):
         seen: set[tuple[Any, ...]] | None = None,
     ) -> set[tuple[Any, ...]]:
         seen = super().render_run(snapshot, seen=seen)
-        self._render_agent_execution(snapshot)
+        if not self.compact:
+            self._render_agent_execution(snapshot)
         return seen
 
     def _visible_activity(self, item: dict[str, Any]) -> bool:
