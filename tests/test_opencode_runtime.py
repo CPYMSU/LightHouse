@@ -17,6 +17,7 @@ from lighthouse.models import Target, TargetKind, Workspace
 from lighthouse.opencode_research import RESEARCH_MCP_ACTIONS
 from lighthouse.opencode_runtime import OpenCodeAgentRuntime
 from lighthouse.opencode_service import OpenCodeServiceError
+from lighthouse.repository import InMemoryRepository
 
 
 class Engine:
@@ -127,6 +128,10 @@ def runtime_for(engine, workspace, *, workspace_id="workspace"):
             "default_cwd": str(workspace), "allowed_roots": [str(workspace)],
         }),
     )
+    return runtime_for_repository(engine, repo)
+
+
+def runtime_for_repository(engine, repo):
     repository = AgentRepositoryAdapter(InMemoryAgentStore(), repo)
     native = SimpleNamespace(repository=repository, kernel=SimpleNamespace(repository=repo))
     return OpenCodeAgentRuntime(native, engine, poll_interval=0.005, timeout=2)
@@ -216,6 +221,59 @@ def test_start_is_async_and_retains_session_until_new_conversation(tmp_path):
         assert third["conversation"]["id"] != conversation_id
     finally:
         engine.launch.set()
+        runtime.shutdown()
+
+
+def test_distinct_workspaces_run_in_parallel_with_independent_permissions(tmp_path):
+    engine = Engine(tmp_path / "state")
+    repository = InMemoryRepository()
+    roots = (tmp_path / "left", tmp_path / "right")
+    workspaces = []
+    for root in roots:
+        root.mkdir()
+        target = repository.create_target(name=root.name, kind=TargetKind.SYSTEM, config={
+            "default_cwd": str(root), "allowed_roots": [str(root)],
+        })
+        workspaces.append(repository.create_workspace(
+            name=root.name, data_target_id=None, system_target_id=target.id,
+        ))
+    runtime = runtime_for_repository(engine, repository)
+
+    try:
+        left, right = [
+            runtime.start(task=workspace.name, workspace_id=workspace.id, actor="operator")
+            for workspace in workspaces
+        ]
+        left_id, right_id = left["run"]["id"], right["run"]["id"]
+        wait_status(runtime, left_id, "running")
+        wait_status(runtime, right_id, "running")
+        assert left["conversation"]["id"] != right["conversation"]["id"]
+        sessions = {session["location"]["directory"]: session_id for session_id, session in engine.sessions.items()}
+        left_session, right_session = [sessions[str(root.resolve())] for root in roots]
+        assert left_session != right_session
+
+        with pytest.raises(ValueError, match="already active in this workspace"):
+            runtime.start(task="Overlapping task", workspace_id=workspaces[0].id, actor="operator")
+        assert len(engine.submitted) == 2
+
+        engine.request(left_session, "per_left", "edit", ["left.txt"])
+        wait_status(runtime, left_id, "awaiting_confirmation")
+        granted = runtime.reply_permission(left_id, actor="operator", request_id="per_left", decision="auto")
+        assert granted["run"]["auto_scope"]["conversation_id"] == left["conversation"]["id"]
+        assert runtime.snapshot(right_id)["pending_operation"] is None
+
+        engine.request(right_session, "per_right", "edit", ["right.txt"])
+        pending = wait_status(runtime, right_id, "awaiting_confirmation")
+        assert not pending["run"]["auto_confirm"]
+        assert pending["pending_operation"]["operation"]["id"] == "per_right"
+        assert engine.responses == [(left_session, "per_left", "once")]
+        runtime.reply_permission(right_id, actor="operator", request_id="per_right", decision="once")
+
+        engine.record(left_session, *final("Left reply"))
+        engine.record(right_session, *final("Right reply"))
+        assert wait_status(runtime, left_id, "succeeded")["run"]["final_message"] == "Left reply"
+        assert wait_status(runtime, right_id, "succeeded")["run"]["final_message"] == "Right reply"
+    finally:
         runtime.shutdown()
 
 

@@ -12,6 +12,7 @@ class TerminalAPI:
         self.workspaces = []
         self.calls = []
         self.runs = {}
+        self.run_context = {}
 
     def request(self, method, path, payload=None):
         self.calls.append((method, path, payload))
@@ -24,7 +25,7 @@ class TerminalAPI:
         if path == "/v1/workspaces":
             if method == "GET":
                 return {"items": self.workspaces, "database_mode": "postgres"}
-            workspace = {"id": "workspace-1", **payload}
+            workspace = {"id": f"workspace-{len(self.workspaces) + 1}", **payload}
             self.workspaces.append(workspace)
             return workspace
         if path == "/v1/memory/scan":
@@ -33,6 +34,10 @@ class TerminalAPI:
             task = payload["task"]
             run_id = f"run-{len(self.runs) + 1}"
             self.runs[run_id] = task
+            self.run_context[run_id] = {
+                "actor": payload["actor"], "workspace_id": payload["workspace_id"],
+                "conversation_id": payload.get("conversation_id") or f"conversation-{run_id}",
+            }
             return self._run(run_id, task)
         if method == "POST" and path == "/v1/operations/write-1/confirm-deferred":
             return {"operation": {"id": "write-1", "status": "running"}}
@@ -41,10 +46,12 @@ class TerminalAPI:
         if method == "POST" and path.startswith("/v1/agent/runs/") and path.endswith("/advance"):
             run_id = path.split("/")[-2]
             return self._run(run_id, self.runs[run_id], confirmed=True)
+        if method == "GET" and path.startswith("/v1/agent/runs/"):
+            run_id = path.rsplit("/", 1)[-1]
+            return self._run(run_id, self.runs[run_id], confirmed=True)
         pytest.fail(f"Unexpected API request: {method} {path}")
 
-    @staticmethod
-    def _run(run_id, task, *, confirmed=False):
+    def _run(self, run_id, task, *, confirmed=False):
         failed = task == "Fail the request"
         pending = task == "Write the file" and not confirmed
         status = "failed" if failed else "succeeded"
@@ -69,9 +76,13 @@ class TerminalAPI:
                 "sequence": 2,
                 "payload": {"message": message},
             })
+        context = self.run_context[run_id]
         return {
-            "run": {"id": run_id, "status": status, "final_message": message},
-            "conversation": {"id": "conversation-1"},
+            "run": {
+                "id": run_id, "status": status, "final_message": message,
+                "actor": context["actor"], "workspace_id": context["workspace_id"],
+            },
+            "conversation": {"id": context["conversation_id"]},
             "steps": steps,
             "pending_operation": operation,
             "agent_observatory": {
@@ -140,6 +151,58 @@ def test_one_off_task_uses_the_same_compact_view(terminal_flow, capsys, monkeypa
     output = capsys.readouterr().out
     assert output.count("Answer for Read once.") == 1
     assert "RECEIPT-BACKED" not in output
+
+
+def test_terminal_windows_start_independent_conversations_and_can_explicitly_resume(terminal_flow):
+    run, api, config_path = terminal_flow
+    terminal.legacy.save_config(config_path, {
+        "actor": "operator", "workspace": "workspace-1", "conversation_id": "legacy-conversation",
+        "last_run_id": "legacy-run",
+    })
+
+    run("Start the first conversation", "Follow up in the first window")
+    output = run("/resume", "Start the second conversation", "/resume run-1", "Continue that first conversation")
+
+    starts = [payload for method, path, payload in api.calls if method == "POST" and path == "/v1/agent/runs"]
+    assert [call["conversation_id"] for call in starts] == [None, "conversation-run-1", None, "conversation-run-1"]
+    assert "Enter a Run ID." in output
+    assert "Answer for Continue that first conversation." in output
+
+
+def test_workspace_busy_error_keeps_the_terminal_open(terminal_flow, monkeypatch):
+    run, api, _ = terminal_flow
+    request = api.request
+
+    def request_while_busy(method, path, payload=None):
+        if method == "POST" and path == "/v1/agent/runs" and payload["task"] == "Try while busy":
+            raise terminal.legacy.CLIError("An OpenCode run is already active in this workspace.")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(api, "request", request_while_busy)
+    output = run("Try while busy", "Try again after the workspace is free")
+
+    assert "An OpenCode run is already active in this workspace." in output
+    assert "Answer for Try again after the workspace is free." in output
+
+
+def test_login_keeps_the_calling_windows_workspace_and_conversation(terminal_flow, tmp_path, monkeypatch):
+    run, api, config_path = terminal_flow
+    another_project = tmp_path / "different-project"
+    another_project.mkdir()
+
+    def login(*, ui):
+        terminal.legacy.save_config(config_path, {
+            "actor": "other-operator", "project_path": str(another_project), "workspace": "other-workspace",
+            "conversation_id": "other-conversation", "model": "updated-model",
+        })
+
+    monkeypatch.setattr(terminal, "login", login)
+    run("Start this window", "/login", "Continue after login")
+
+    first, second = [payload for method, path, payload in api.calls if method == "POST" and path == "/v1/agent/runs"]
+    assert second["workspace_id"] == first["workspace_id"]
+    assert second["actor"] == first["actor"]
+    assert second["conversation_id"] == "conversation-run-1"
 
 
 def test_view_switches_live_and_restores_saved_preference(terminal_flow):

@@ -45,6 +45,20 @@ LEGACY_COMMANDS = {
     "agent-resume", "agent-input", "agent-events",
 }
 _MODEL_PROFILE_KEYS = ("model_base_url", "model", "model_key_source", "model_json_mode")
+_WORKSPACE_FIELDS = (
+    "workspace", "workspace_name", "project_path", "platform", "system_target", "desktop_target", "mode",
+)
+_WINDOW_PREFERENCES = ("terminal_view", "observe_mode", "work_intensity", "auto_mode")
+
+
+class TerminalWindow(dict[str, Any]):
+    """Keep each interactive terminal's workspace and run pointers in its own process."""
+
+    def __init__(self, settings: dict[str, Any]) -> None:
+        super().__init__(settings)
+        for key in (*_WORKSPACE_FIELDS, "conversation_id", "last_run_id", "memory_scanned_workspace"):
+            self.pop(key, None)
+        self.saved_preferences = {key: settings.get(key) for key in _WINDOW_PREFERENCES}
 
 
 def _config() -> tuple[Path, dict[str, Any]]:
@@ -54,6 +68,16 @@ def _config() -> tuple[Path, dict[str, Any]]:
 
 
 def _save(config: dict[str, Any]) -> None:
+    if isinstance(config, TerminalWindow):
+        preferences = {
+            key: config[key] for key, saved in config.saved_preferences.items()
+            if key in config and config[key] != saved
+        }
+        if preferences:
+            path, current = _config()
+            legacy.save_config(path, {**current, **preferences})
+            config.saved_preferences.update(preferences)
+        return
     path, current = _config()
     # Other terminals can change the model profile or PostgreSQL settings.
     value = {key: item for key, item in config.items() if key not in {"active_database_mode", "active_agent_engine"}}
@@ -440,6 +464,27 @@ def _named(items: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     return next((item for item in items if item.get("name") == name), None)
 
 
+def _create_local_binding(client: legacy.Client, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return client.request("POST", path, payload)
+    except legacy.CLIError as failure:
+        # Another window can register this binding between our list and create requests.
+        try:
+            existing = _named(client.request("GET", path).get("items", []), payload["name"])
+        except legacy.CLIError:
+            raise failure from None
+        if not existing or not existing.get("id") or existing.get("active") is False:
+            raise
+        for key, value in payload.items():
+            if key == "config":
+                registered = existing.get("config") or {}
+                if any(registered.get(field) != expected for field, expected in value.items()):
+                    raise
+            elif existing.get(key) != value:
+                raise
+        return existing
+
+
 def _desktop_config(platform: str, project_path: Path) -> dict[str, Any]:
     apps = ["explorer.exe", "msedge.exe", "chrome.exe", "firefox.exe", "notepad.exe", "code.exe"] if platform == "windows" else ["Safari", "Google Chrome", "Firefox", "Arc", "Finder"]
     return {"platform": platform, "default_cwd": str(project_path), "allowed_roots": [str(project_path)], "allowed_apps": apps, "allowed_schemes": ["http", "https", "file"], "browser": "default"}
@@ -463,19 +508,26 @@ def ensure_workspace(client: legacy.Client, config: dict[str, Any], project_path
         test_command = _project_test_command(project_path)
         if test_command:
             target_config["test_command"] = test_command
-        system_target = client.request("POST", "/v1/targets", {"name": system_name, "kind": "system", "config": target_config})
+        system_target = _create_local_binding(
+            client, "/v1/targets", {"name": system_name, "kind": "system", "config": target_config},
+        )
     desktop_target: dict[str, Any] | None = None
     if platform in {"macos", "windows"}:
         desktop_target = _named(targets, desktop_name)
         if desktop_target is None:
-            desktop_target = client.request("POST", "/v1/targets", {"name": desktop_name, "kind": "desktop", "config": _desktop_config(platform, project_path)})
+            desktop_target = _create_local_binding(client, "/v1/targets", {
+                "name": desktop_name, "kind": "desktop", "config": _desktop_config(platform, project_path),
+            })
     workspace_response = client.request("GET", "/v1/workspaces")
     config["active_database_mode"] = workspace_response.get("database_mode")
     config["active_agent_engine"] = workspace_response.get("agent_engine")
     workspaces = workspace_response.get("items", [])
     workspace = _named(workspaces, workspace_name)
     if workspace is None:
-        workspace = client.request("POST", "/v1/workspaces", {"name": workspace_name, "data_target_id": None, "system_target_id": system_target["id"], "desktop_target_id": desktop_target["id"] if desktop_target else None})
+        workspace = _create_local_binding(client, "/v1/workspaces", {
+            "name": workspace_name, "data_target_id": None, "system_target_id": system_target["id"],
+            "desktop_target_id": desktop_target["id"] if desktop_target else None,
+        })
     if previous_workspace and previous_workspace != str(workspace["id"]):
         if config["active_agent_engine"] != "opencode" or config.get("workspace_name") != workspace_name:
             config.pop("conversation_id", None)
@@ -505,7 +557,10 @@ def _scan_memory(client: legacy.Client, config: dict[str, Any], ui: SwissTermina
         return None
 
 
-def init_project(path: str | None = None, *, ui: SwissTerminal | None = None) -> int:
+def init_project(
+    path: str | None = None, *, ui: SwissTerminal | None = None,
+    config: dict[str, Any] | None = None, client: legacy.Client | None = None,
+) -> int:
     ui = ui or SwissTerminal()
     if path and path.casefold() == "desktop":
         project = local_desktop_path()
@@ -513,19 +568,28 @@ def init_project(path: str | None = None, *, ui: SwissTerminal | None = None) ->
             raise legacy.CLIError("LightHouse could not find this account's Desktop folder.")
     else:
         project = Path(path or os.getcwd())
-    _path, config = _config()
-    client = _client(config)
+    if config is None:
+        _path, config = _config()
+    client = client or _client(config)
     with ui.busy("WORKSPACE / BIND SYSTEM + DESKTOP"):
         workspace_id = ensure_workspace(client, config, project)
     _scan_memory(client, config, ui)
+    if isinstance(config, TerminalWindow):
+        shared_path, shared = _config()
+        if shared.get("workspace") != workspace_id:
+            for key in ("conversation_id", "last_run_id", "memory_scanned_workspace"):
+                shared.pop(key, None)
+        shared.update({field: config[field] for field in _WORKSPACE_FIELDS})
+        legacy.save_config(shared_path, shared)
     kernels = "SYSTEM + DESKTOP" if _host_platform() in {"macos", "windows"} else "SYSTEM"
     ui.notice("WORKSPACE READY", f"{project.resolve()}\nWorkspace {workspace_id}\nKernels {kernels}", tone="green")
     return 0
 
 
-def doctor(*, ui: SwissTerminal | None = None) -> int:
+def doctor(*, ui: SwissTerminal | None = None, config: dict[str, Any] | None = None) -> int:
     ui = ui or SwissTerminal()
-    _path, config = _config()
+    if config is None:
+        _path, config = _config()
     checks: dict[str, Any] = {"control_key": len(control_api_key()) >= 16, "model_config": bool(config.get("model_base_url") and config.get("model")), "secret_store": secret_store_name(), "platform": config.get("platform") or _host_platform(), "url": _base_url(config), "workspace": config.get("workspace"), "project_path": config.get("project_path"), "desktop_target": config.get("desktop_target"), "conversation": config.get("conversation_id"), "memory_index": config.get("memory_scanned_workspace") == config.get("workspace"), "kernel_profile": config.get("mode") or "auto"}
     try:
         checks["api"] = _client(config).request("GET", "/healthz")
