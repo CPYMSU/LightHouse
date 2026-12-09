@@ -85,7 +85,7 @@ def runtime(decisions, *, capabilities=DEFAULT_CAPABILITIES):
     return agent, kernel, workspace, executor, provider
 
 
-def test_one_auto_confirmation_covers_all_later_run_capabilities():
+def test_run_auto_covers_normal_operations_but_requires_critical_step_up():
     passkey_capability = Capability(
         tool_name="system.passkey.fixture.v1",
         command="passkey fixture",
@@ -130,7 +130,12 @@ def test_one_auto_confirmation_covers_all_later_run_capabilities():
     )
     assert pending["run"]["status"] == AgentRunStatus.AWAITING_CONFIRMATION.value
 
-    done = agent.authorize_auto(pending["run"]["id"], actor="adsin")
+    critical = agent.authorize_auto(pending["run"]["id"], actor="adsin")
+    assert critical["run"]["status"] == AgentRunStatus.AWAITING_CONFIRMATION.value
+    assert critical["pending_operation"]["operation"]["capability"] == "system.passkey.fixture.v1"
+    assert "system.passkey.fixture.v1" not in [name for name, _arguments in executor.calls]
+    _kernel.confirm(critical["pending_operation"]["operation"]["id"], actor="adsin")
+    done = agent.advance(pending["run"]["id"])
 
     assert done["run"]["status"] == AgentRunStatus.SUCCEEDED.value
     assert [name for name, _arguments in executor.calls] == [
@@ -142,7 +147,7 @@ def test_one_auto_confirmation_covers_all_later_run_capabilities():
     scopes = [step for step in done["steps"] if step["kind"] == "auto_scope_granted"]
     confirmations = [step for step in done["steps"] if step["kind"] == "auto_confirmation"]
     assert len(scopes) == 1
-    assert len(confirmations) == 3
+    assert len(confirmations) == 2
     assert scopes[0]["payload"]["scope"]["run_wide"] is True
     assert scopes[0]["payload"]["scope"]["allowed_capabilities"] == ["*"]
 
