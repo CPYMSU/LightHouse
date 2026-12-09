@@ -71,7 +71,7 @@ def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
             "/login  Choose a model provider and model\n"
             "/model-key  Replace the model API key\n"
             "/database  Check storage and optional PostgreSQL\n"
-        "/history [query]  Find saved local runs\n"
+            "/history [query]  Find saved local runs\n"
             "/exit  Close LightHouse",
             tone="cyan",
         )

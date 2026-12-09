@@ -164,7 +164,7 @@ class Settings:
         instance_id = os.environ.get("LIGHTHOUSE_INSTANCE_ID", "").strip() or str(local.get("instance_id") or "default").strip()
         instance_name = os.environ.get("LIGHTHOUSE_INSTANCE_NAME", "").strip() or str(local.get("instance_name") or instance_id).strip()
         instance_home = lighthouse_home() if instance_id == "default" else lighthouse_home() / "instances" / instance_id
-        sqlite_path = "" if storage == "temporary" else str(Path(os.environ.get("LIGHTHOUSE_SQLITE_PATH") or instance_home / "data" / "lighthouse.sqlite3").expanduser().resolve())
+        sqlite_path = "" if storage == "temporary" else str(Path(os.environ.get("LIGHTHOUSE_SQLITE_PATH") or local.get("sqlite_path") or instance_home / "data" / "lighthouse.sqlite3").expanduser().resolve())
         return cls(
             database_url=database_url,
             sqlite_path=sqlite_path,

@@ -409,8 +409,15 @@ class OpenCodeAgentRuntime:
             response_status=saved["response_status"], goal_status=saved["goal_status"], warning=saved["warning"],
         )
         if self.local_history is not None:
-            self.local_history.bind_external_conversation(run_id=run_id, actor=saved["actor"],
-                workspace_id=saved["workspace_id"], conversation_id=turn.conversation_id)
+            try:
+                self.repository.get_workspace(saved["workspace_id"])
+            except KeyError:
+                # A pre-SQLite checkpoint used an ephemeral workspace ID. It remains
+                # explicitly resumable through OpenCode; do not misattribute history.
+                pass
+            else:
+                self.local_history.bind_external_conversation(run_id=run_id, actor=saved["actor"],
+                    workspace_id=saved["workspace_id"], conversation_id=turn.conversation_id)
         for step in (snapshot["steps"] if existing_steps is None else existing_steps):
             if existing_steps is None:
                 self.repository.append_agent_step(run_id, step["kind"], step["payload"])

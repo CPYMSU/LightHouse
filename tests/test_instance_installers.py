@@ -31,17 +31,16 @@ def test_macos_bootstrap_uses_two_github_hosts_and_validates_downloads():
     assert "api.github.com/repos/Homebrew/install/contents/install.sh" in script
 
 
-def test_macos_installer_recovers_postgres_without_touching_data():
+def test_macos_installer_does_not_require_postgres_or_touch_existing_data():
     script = Path("install-macos.sh").read_text(encoding="utf-8")
-    assert "start_postgres_with_recovery" in script
-    assert "postgres_ready" in script
-    assert "wait_for_postgres" in script
-    assert "brew services cleanup" in script
-    assert 'launchctl bootout "gui/$(id -u)/homebrew.mxcl.postgresql@16"' in script
-    assert '"$PG_BIN/pg_ctl" -D "$PG_DATA" -l "$PG_LOG" start' in script
-    assert "Existing database files were not modified" in script
-    assert 'rm -rf "$PG_DATA"' not in script
+    assert "brew install postgresql" not in script
+    assert "start_postgres_with_recovery" not in script
+    assert "pg_isready" not in script
+    assert "createdb" not in script
     assert "initdb" not in script
+    assert "LightHouse database migration failed" not in script
+    assert "SQLite is embedded" in script
+    assert "if sys.argv[2]:" in script
 
 
 def test_macos_installer_repairs_lighthouse_launchd_registration():
