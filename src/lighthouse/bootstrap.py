@@ -34,6 +34,7 @@ from .extra_capabilities import SYSTEM_TYPED_CAPABILITIES
 from .intensity_provider import IntensityAwareAgentBusProvider
 from .kernel import OperationKernel
 from .runtime import RuntimeServices
+from .sqlite_storage import SQLiteAgentStore, SQLiteDatabase, SQLiteRepository
 from .massive_build import PostgresMassiveBuildStore
 from .massive_build_capabilities import MASSIVE_BUILD_CAPABILITIES
 from .mega_brain import MegaProjectLightHouseBrain
@@ -78,6 +79,27 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
         self._conversation_for_run: dict[str, str] = {}
         self._conversation_lock = RLock()
         self._desktop_path = local_desktop_path()
+        self.local_history = repository.store if isinstance(repository.store, SQLiteAgentStore) else None
+
+    def _hydrate_conversation(self, run_id: str) -> str | None:
+        if self.local_history is None:
+            return self._conversation_for_run.get(run_id)
+        row = self.local_history.conversation_for_run(run_id)
+        if row is None:
+            return None
+        cid = row["id"]
+        conversation = self._conversations.get(cid)
+        if conversation is None:
+            conversation = _BasicConversation(actor=row["actor"], workspace_id=row["workspace_id"])
+            self._conversations[cid] = conversation
+        conversation.runs = deque(self.local_history.conversation_runs(cid, limit=_BASIC_PRIOR_TURNS + 1))
+        self._conversation_for_run[run_id] = cid
+        self._conversations.move_to_end(cid)
+        if len(self._conversations) > _BASIC_CONVERSATION_LIMIT:
+            _, oldest = self._conversations.popitem(last=False)
+            for removed in oldest.runs:
+                self._conversation_for_run.pop(removed, None)
+        return cid
 
     def start(
         self,
@@ -104,6 +126,15 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
                 if previous_run.actor != actor or previous_run.workspace_id != workspace_id:
                     raise PermissionError("run belongs to a different conversation")
         run_id = run_id or str(uuid4())
+        if self.local_history is not None:
+            with self._conversation_lock:
+                self.local_history.bind_conversation(
+                    run_id=run_id, actor=actor, workspace_id=workspace_id,
+                    conversation_id=conversation_id, new=new_conversation,
+                )
+                self._hydrate_conversation(run_id)
+            kwargs.pop("auto_confirm", None)
+            return super().start(task=task, actor=actor, workspace_id=workspace_id, run_id=run_id, **kwargs)
         with self._conversation_lock:
             linked = self._conversation_for_run.get(run_id)
             conversation_id = linked or (None if new_conversation else conversation_id)
@@ -134,7 +165,7 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
     def snapshot(self, run_id: str) -> dict[str, Any]:
         snapshot = super().snapshot(run_id)
         with self._conversation_lock:
-            conversation_id = self._conversation_for_run.get(run_id)
+            conversation_id = self._hydrate_conversation(run_id)
             if conversation_id:
                 conversation = self._conversations[conversation_id]
                 snapshot["conversation"] = {
@@ -160,7 +191,7 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
             if run.status != AgentRunStatus.AWAITING_CONFIRMATION or not run.pending_operation_id:
                 raise ValueError("agent run has no pending operation to authorize")
             pending = self.kernel.snapshot(run.pending_operation_id)
-            conversation_id = self._conversation_for_run.get(run_id)
+            conversation_id = self._hydrate_conversation(run_id)
             scope = self._conversation_target_scope(run, conversation_id)
             if scope is None or not self._approval_covers(run, pending, scope):
                 raise ValueError("This operation requires individual approval.")
@@ -287,7 +318,7 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
 
     def _auto_scope_for_operation(self, run, operation: dict[str, Any]) -> dict[str, Any] | None:
         with self._conversation_lock:
-            conversation_id = self._conversation_for_run.get(run.id)
+            conversation_id = self._hydrate_conversation(run.id)
             conversation = self._conversations.get(conversation_id) if conversation_id else None
             if conversation is None or conversation.approval is None:
                 return None
@@ -302,10 +333,12 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
 
     def _conversation_history(self, run_id: str, actor: str, workspace_id: str) -> list[str]:
         with self._conversation_lock:
-            conversation_id = self._conversation_for_run.get(run_id)
+            conversation_id = self._hydrate_conversation(run_id)
             conversation = self._conversations.get(conversation_id) if conversation_id else None
             if conversation is None or conversation.actor != actor or conversation.workspace_id != workspace_id:
                 return []
+            if self.local_history is not None:
+                return self.local_history.conversation_runs(conversation_id, before_run=run_id, limit=_BASIC_PRIOR_TURNS)
             runs = list(conversation.runs)
             return runs[:runs.index(run_id)]
 
@@ -385,8 +418,10 @@ class BasicAgentRuntime(WorkIntensityMixin, AgentRuntime):
     def _system_prompt(self, run) -> str:
         setup = self.settings.database_status()
         return (
-            "LightHouse is in basic mode. Run state is temporary and PostgreSQL features "
-            "such as durable memory and the Agent Bus are unavailable. Help the operator "
+            ("LightHouse uses local SQLite. Conversation turns and operation receipts persist across restarts. Advanced Memory Fabric and Agent Bus require PostgreSQL. "
+             if self.local_history is not None else
+             "LightHouse is in basic mode. Run state is temporary and PostgreSQL features such as durable memory and the Agent Bus are unavailable. ")
+            + "Help the operator "
             "understand how to enable PostgreSQL when they ask. Installation is a separate "
             "command for the operator to run locally. The current conversation includes "
             "recent requests, replies, and paths from successful tool receipts. Use those "
@@ -440,8 +475,9 @@ def build_kernel(settings: Settings, *, migrate: bool = True) -> OperationKernel
     }
     if not settings.database_url:
         capabilities = (*DEFAULT_CAPABILITIES, *SYSTEM_TYPED_CAPABILITIES, *RESEARCH_CAPABILITIES)
+        repository = SQLiteRepository(SQLiteDatabase(settings.sqlite_path)) if settings.sqlite_path else InMemoryRepository()
         return OperationKernel(
-            InMemoryRepository(),
+            repository,
             CapabilityRegistry(cap for cap in capabilities if cap.executor in local_executors),
             local_executors,
         )
@@ -526,8 +562,10 @@ def build_brain(settings: Settings, kernel: OperationKernel) -> AgentRuntime:
     else:
         provider = DisabledProvider()
     if not settings.database_url:
+        store = (SQLiteAgentStore(kernel.repository.database)
+                 if isinstance(kernel.repository, SQLiteRepository) else InMemoryAgentStore())
         native_runtime = BasicAgentRuntime(
-            AgentRepositoryAdapter(InMemoryAgentStore(), kernel.repository), kernel, provider, settings
+            AgentRepositoryAdapter(store, kernel.repository), kernel, provider, settings
         )
         if settings.basic_engine == "opencode":
             from .opencode_runtime import OpenCodeAgentRuntime

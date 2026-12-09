@@ -374,6 +374,21 @@ class SQLiteAgentStore:
             conn.execute("INSERT INTO lh_conversation_runs(run_id,conversation_id) VALUES (?,?)", (run_id, conversation_id))
             return conversation_id
 
+    def bind_external_conversation(self, *, run_id, actor, workspace_id, conversation_id):
+        # External engines own the session ID; keep an indexed binding to the same Run.
+        with self.database.connect(write=True) as conn:
+            row = conn.execute("SELECT * FROM lh_conversations WHERE id=?", (conversation_id,)).fetchone()
+            if row is None:
+                conn.execute("INSERT INTO lh_conversations VALUES (?,?,?,?)",
+                             (conversation_id, actor, workspace_id, utc_now().isoformat()))
+            elif (row["actor"], row["workspace_id"]) != (actor, workspace_id):
+                raise PermissionError("conversation belongs to a different actor or workspace")
+            link = conn.execute("SELECT conversation_id FROM lh_conversation_runs WHERE run_id=?", (run_id,)).fetchone()
+            if link and link["conversation_id"] != conversation_id:
+                raise PermissionError("run belongs to a different conversation")
+            if link is None:
+                conn.execute("INSERT INTO lh_conversation_runs(run_id,conversation_id) VALUES (?,?)", (run_id, conversation_id))
+
     def conversation_for_run(self, run_id):
         with self.database.connect() as conn:
             row = conn.execute("SELECT c.* FROM lh_conversations c JOIN lh_conversation_runs r ON c.id=r.conversation_id WHERE r.run_id=?", (run_id,)).fetchone()

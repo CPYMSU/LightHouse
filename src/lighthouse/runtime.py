@@ -62,14 +62,18 @@ class RuntimeCoordinator:
         return (self.scheduler or self.backend).provide_input(run_id, actor=actor, message=message)
 
     def capabilities(self, settings: Any) -> dict[str, Any]:
-        postgres = self.memory is not None
+        postgres = bool(settings.database_url and self.memory is not None)
+        local = bool(settings.sqlite_path and not settings.database_url)
         engine = "native" if postgres else settings.basic_engine
         return {
             "contract_version": 1,
             "engine": engine,
             "database_mode": settings.database_mode,
-            "memory_store": "postgresql" if postgres else ("opencode_local" if engine == "opencode" else "in_memory"),
-            "durable_memory": postgres or engine == "opencode",
+            "memory_store": "postgresql" if postgres else ("sqlite" if local else ("opencode_local" if engine == "opencode" else "in_memory")),
+            "durable_memory": postgres or local or engine == "opencode",
+            "durable_operations": postgres or local,
+            "advanced_memory_fabric": postgres,
+            "local_history": local,
             "shared_memory": postgres,
             "agent_bus": getattr(self.backend, "agent_bus", None) is not None,
             "code_foundry_mode": getattr(self.backend, "code_foundry_mode", "off"),

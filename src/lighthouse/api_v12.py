@@ -80,6 +80,18 @@ def create_app(
             raise HTTPException(status_code=409, detail="Massive Build is not configured")
         return massive_build
 
+    @app.get("/v1/local/history", dependencies=[Depends(require_operator)])
+    def local_history(workspace_id: str, actor: str, q: str = "", limit: int = 50) -> dict[str, Any]:
+        history = getattr(agent_runtime, "local_history", None)
+        if history is None:
+            raise HTTPException(status_code=409, detail="Local SQLite history is not active")
+        kernel.repository.get_workspace(workspace_id)
+        if q.strip():
+            items = history.search_history(actor=actor, workspace_id=workspace_id, query=q, limit=limit)
+        else:
+            items = history.list_conversations(actor=actor, workspace_id=workspace_id, limit=limit)
+        return {"items": items, "count": len(items)}
+
     @app.get("/v1/admin/runtime", dependencies=[Depends(require_operator)])
     def runtime_contract() -> dict[str, Any]:
         return app.state.runtime_coordinator.capabilities(settings)

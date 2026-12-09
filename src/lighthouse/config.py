@@ -9,7 +9,7 @@ import sys
 from typing import Any
 
 from .codex_engine.models import normalize_engine_mode
-from .instances import base_config_path
+from .instances import base_config_path, lighthouse_home
 from .secrets import control_api_key, keychain_get, model_api_key, model_key_service
 
 
@@ -70,10 +70,12 @@ class Settings:
     database_configured: bool = False
     basic_engine: str = "native"
     opencode_binary: str = "opencode"
+    sqlite_path: str = ""
+    sqlite_unavailable: bool = False
 
     @property
     def database_mode(self) -> str:
-        return "postgres" if self.database_url else "basic"
+        return "postgres" if self.database_url else ("sqlite" if self.sqlite_path else "basic")
 
     def database_status(self) -> dict[str, bool | str]:
         setup_supported = sys.platform == "win32" and self.instance_id == "default"
@@ -81,6 +83,17 @@ class Settings:
         if self.database_url:
             state = "ready"
             next_step = "PostgreSQL is active."
+        elif self.sqlite_path:
+            state = "degraded" if self.database_unavailable else "ready"
+            next_step = "SQLite local storage is active; no database server is required."
+            if self.database_unavailable:
+                next_step += " PostgreSQL was unavailable; its existing data is unchanged."
+            if setup_supported:
+                next_step += (" Run `lh database install --existing` to retry the saved PostgreSQL connection."
+                              if self.database_configured else " PostgreSQL is optional: `lh database install`.")
+        elif self.sqlite_unavailable:
+            state = "unavailable"
+            next_step = "Local SQLite could not be opened. This temporary session does not persist state. Check the storage path and permissions; existing data was not deleted."
         elif setup_supported and self.database_configured:
             next_step = (
                 "Run `lh database install --existing` locally to enable the saved PostgreSQL connection. "
@@ -97,7 +110,10 @@ class Settings:
         return {
             "mode": self.database_mode,
             "state": state,
-            "configured": bool(self.database_url or self.database_configured or self.database_unavailable),
+            "configured": bool(self.sqlite_path or self.database_url or self.database_configured or self.database_unavailable),
+            "postgres_configured": bool(self.database_url or self.database_configured or self.database_unavailable),
+            "durable": bool(self.database_url or self.sqlite_path),
+            "sqlite_unavailable": self.sqlite_unavailable,
             "managed": self.database_managed,
             "setup_supported": setup_supported,
             "next_step": next_step,
@@ -112,8 +128,11 @@ class Settings:
             database_url = configured_database if local.get("database_enabled") is True else ""
         else:
             database_url = environment_database or configured_database
-        if not database_url and sys.platform != "win32" and local.get("database_mode") != "basic":
-            database_url = f"postgresql://{getpass.getuser()}@127.0.0.1:5432/lighthouse"
+        storage = str(os.environ.get("LIGHTHOUSE_STORAGE") or local.get("database_mode") or "").strip().lower()
+        if storage in {"sqlite", "temporary"}:
+            database_url = ""
+        # Legacy Basic configurations now acquire embedded local persistence.
+        # Explicit PostgreSQL URLs remain active; never guess an unconfigured server.
         api_key = control_api_key()
         if len(api_key) < 16:
             raise RuntimeError("LightHouse control credential is missing; run the platform installer or set LIGHTHOUSE_API_KEY")
@@ -144,8 +163,11 @@ class Settings:
         )
         instance_id = os.environ.get("LIGHTHOUSE_INSTANCE_ID", "").strip() or str(local.get("instance_id") or "default").strip()
         instance_name = os.environ.get("LIGHTHOUSE_INSTANCE_NAME", "").strip() or str(local.get("instance_name") or instance_id).strip()
+        instance_home = lighthouse_home() if instance_id == "default" else lighthouse_home() / "instances" / instance_id
+        sqlite_path = "" if storage == "temporary" else str(Path(os.environ.get("LIGHTHOUSE_SQLITE_PATH") or instance_home / "data" / "lighthouse.sqlite3").expanduser().resolve())
         return cls(
             database_url=database_url,
+            sqlite_path=sqlite_path,
             database_configured=bool(configured_database),
             database_managed=bool(configured_database and database_url == configured_database and local.get("database_managed")),
             api_key=api_key,
