@@ -143,6 +143,7 @@ def test_windows_installer_sequences_application_and_service_without_postgres():
     assert "install-windows-core.ps1" in script
     assert "install-windows-service.ps1" in script
     assert script.index("-Stage Install") < script.index("-Stage Finalize")
+    assert "-Stage Finalize -ExpectBasic" in script
     assert "LIGHTHOUSE_BOOTSTRAP_VALIDATE" in script
     assert "powershell.exe" in script
 
@@ -166,6 +167,15 @@ def test_windows_application_core_never_starts_service_or_waits_for_health():
     assert "Model API key" in script
     assert "database preparation did not provide database_url" not in script
     assert "press Enter to set up later" in script
+    assert 'set "PYTHONUTF8=1"' in script
+
+
+def test_windows_install_and_upgrade_start_with_database_disabled():
+    script = Path("install-windows-core.ps1").read_text(encoding="utf-8")
+    assert "$Config = Read-JsonConfig $ConfigFile" in script
+    assert "$Config['database_enabled'] = $false\nSave-Config $ConfigFile $Config" in script
+    assert "LIGHTHOUSE_DATABASE_URL" not in script
+    assert "$Config['database_url'] =" not in script
 
 
 def test_windows_service_installer_owns_health_and_diagnostics():
@@ -174,6 +184,8 @@ def test_windows_service_installer_owns_health_and_diagnostics():
     assert "Start-ScheduledTask" in script
     assert "Wait-ApiHealth 20" in script
     assert "Wait-ApiHealth 45" in script
+    assert "$health.database_mode -eq 'basic'" in script
+    assert "if ($IncludePostgres) { $logNames += 'postgres.log' }" in script
     assert "startup-error.log" in script
     assert "startup-direct-error.log" in script
     assert "server-error.log" in script
@@ -184,6 +196,8 @@ def test_windows_service_installer_owns_health_and_diagnostics():
     assert "& '$escapedPython' -m lighthouse.server *>>" not in script
     assert "& $LhExe migrate" not in script
     assert "doctor" in script
+    assert "$env:PYTHONUTF8 = '1'\n    & $LhExe doctor" in script
+    assert "$env:PYTHONUTF8 = $previousPythonUtf8" in script
 
 
 def test_windows_private_database_bootstrap_never_requests_postgres_password():

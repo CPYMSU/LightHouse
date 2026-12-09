@@ -201,12 +201,6 @@ if (-not $Git) {
 if (-not $Git) { Fail 'Git did not become available' }
 
 $Config = Read-JsonConfig $ConfigFile
-if (-not $Config['database_url'] -and $env:LIGHTHOUSE_DATABASE_URL) {
-    $databaseUrl = $env:LIGHTHOUSE_DATABASE_URL.Trim()
-    if ($databaseUrl -notmatch '^postgres(?:ql)?://') { Fail 'LIGHTHOUSE_DATABASE_URL must be a PostgreSQL URL' }
-    $Config['database_url'] = $databaseUrl
-    $Config['database_managed'] = $false
-}
 $PreferredApiPort = if ($Config.ContainsKey('port')) { [int]$Config['port'] } else { $ApiPortStart }
 $ApiPort = Find-FreeApiPort $PreferredApiPort
 if ($ApiPort -ne $PreferredApiPort) {
@@ -286,6 +280,8 @@ $Config['platform'] = 'windows'
 $Config['instance_id'] = 'default'
 $Config['instance_name'] = 'default'
 $Config['instance_kind'] = 'system'
+# Every install starts basic. Keep a previously configured connection available for opt-in.
+$Config['database_enabled'] = $false
 Save-Config $ConfigFile $Config
 
 $previousConfig = $env:LIGHTHOUSE_CONFIG
@@ -310,6 +306,7 @@ $cmdContent = @(
     '@echo off'
     'setlocal'
     'set "LIGHTHOUSE_HOME=%~dp0.."'
+    'set "PYTHONUTF8=1"'
     '"%~dp0..\venv\Scripts\lh.exe" %*'
     ''
 ) -join "`r`n"

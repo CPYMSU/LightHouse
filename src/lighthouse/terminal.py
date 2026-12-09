@@ -43,7 +43,10 @@ def _save(config: dict[str, Any]) -> None:
     path, _current = _config()
     # A terminal can remain open while another process enables PostgreSQL.
     value = {key: item for key, item in config.items() if key != "active_database_mode"}
-    for key in ("database_url", "database_managed", "database_mode", "database_port", "postgres_bin", "postgres_data_dir"):
+    for key in (
+        "database_url", "database_enabled", "database_managed", "database_mode",
+        "database_port", "postgres_bin", "postgres_data_dir",
+    ):
         if key in _current:
             value[key] = _current[key]
         else:

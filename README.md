@@ -275,16 +275,18 @@ irm https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows.ps1
 The installers preserve PostgreSQL data, configuration and native secret storage
 during upgrades.
 
-On a new Windows installation, `lh` starts with local system, desktop, and
-research capabilities without installing a PostgreSQL server. Configure the
-model API during setup or later with `lh login` to use AI-assisted tasks.
-State in this mode lasts until the background service restarts.
+Every Windows install or upgrade starts `lh` in basic mode with local system,
+desktop, and research capabilities. State in basic mode lasts until the
+background service restarts. Configure the model API during setup or later
+with `lh login` to use AI-assisted tasks.
 
-Use `lh database status` or `/database` in the terminal to see the active backend.
-Run `lh database install`
-to enable persistent storage with a private PostgreSQL cluster, or supply
-`LIGHTHOUSE_DATABASE_URL` in your current PowerShell session and run
-`lh database install --external`. See [Windows PostgreSQL setup](docs/WINDOWS_PRIVATE_DATABASE.md).
+Use `lh database status` or `/database` in the terminal to see the database
+options. Run `lh database install` to set up a private PostgreSQL cluster,
+`lh database install --existing` to enable a saved connection, or
+`lh database install --external` to use the `LIGHTHOUSE_DATABASE_URL` in your
+current PowerShell session. A successful selection applies across ordinary
+restarts. The next install or upgrade starts in basic mode again. See
+[Windows PostgreSQL setup](docs/WINDOWS_PRIVATE_DATABASE.md).
 
 ## Use
 

@@ -3,6 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import socket
+import subprocess
+import sys
+from textwrap import dedent
+
+import pytest
 
 from lighthouse import instances
 
@@ -136,3 +141,81 @@ def test_starting_a_stopped_instance_reallocates_a_conflicting_port(tmp_path, mo
     updated = json.loads(config_path.read_text(encoding="utf-8"))
     assert updated["port"] == 8792
     assert updated["url"] == "http://127.0.0.1:8792"
+
+
+def _managed_database(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "PG_VERSION").write_text("16", encoding="ascii")
+    (tmp_path / ("pg_ctl.exe" if sys.platform == "win32" else "pg_ctl")).touch()
+    return {
+        "database_managed": True,
+        "postgres_bin": str(tmp_path),
+        "postgres_data_dir": str(data_dir),
+    }
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process handle inheritance")
+def test_cold_database_start_returns_while_daemon_is_listening(tmp_path, monkeypatch):
+    """pg_ctl can exit before PostgreSQL releases its inherited output handles."""
+    pg_ctl = tmp_path / "pg_ctl_fixture.py"
+    pg_ctl.write_text(dedent("""\
+        from pathlib import Path
+        import socket
+        import subprocess
+        import sys
+        import time
+
+        ready = Path(__file__).with_name("ready")
+        stop = Path(__file__).with_name("stop")
+        action = sys.argv[1]
+        if action == "status":
+            raise SystemExit(3)
+
+        deadline = time.monotonic() + 8
+        if action == "start":
+            subprocess.Popen([sys.executable, __file__, "daemon"], close_fds=False)
+            while not ready.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise SystemExit(0 if ready.is_file() else 1)
+
+        # Keep inherited input/output handles alive until the caller returns.
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            port = ready.with_suffix(".tmp")
+            port.write_text(str(server.getsockname()[1]), encoding="ascii")
+            port.replace(ready)
+            while not stop.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+    """), encoding="utf-8")
+    config = _managed_database(tmp_path)
+    monkeypatch.setenv("LIGHTHOUSE_HOME", str(tmp_path))
+    native_run = subprocess.run
+
+    def run_fixture(command, **kwargs):
+        return native_run([sys.executable, str(pg_ctl), *command[1:]], **kwargs)
+
+    monkeypatch.setattr(instances.subprocess, "run", run_fixture)
+    try:
+        instances.ensure_managed_database(config)
+        port = int((tmp_path / "ready").read_text(encoding="ascii"))
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+    finally:
+        (tmp_path / "stop").touch()
+
+
+def test_managed_database_start_timeout_becomes_instance_error(tmp_path, monkeypatch):
+    config = _managed_database(tmp_path)
+    monkeypatch.setenv("LIGHTHOUSE_HOME", str(tmp_path))
+
+    def time_out(command, **kwargs):
+        assert kwargs["timeout"] > 0
+        if command[1] == "status":
+            return subprocess.CompletedProcess(command, 3)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(instances.subprocess, "run", time_out)
+    with pytest.raises(instances.InstanceError, match="timed out"):
+        instances.ensure_managed_database(config)

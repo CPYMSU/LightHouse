@@ -59,9 +59,10 @@ def create_instance_app(settings: Settings) -> InstanceAwareApp:
     except (psycopg.Error, InstanceError, OSError) as exc:
         if sys.platform != "win32" or not settings.database_url:
             raise
+        reason = str(exc) if isinstance(exc, InstanceError) else type(exc).__name__
         logging.getLogger(__name__).warning(
             "PostgreSQL startup failed (%s). LightHouse is starting in basic mode; run lh database status.",
-            type(exc).__name__,
+            reason,
         )
         basic_settings = replace(settings, database_url="", database_unavailable=True)
         return InstanceAwareApp(create_app(basic_settings), basic_settings)

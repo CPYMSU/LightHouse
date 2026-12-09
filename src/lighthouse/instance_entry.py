@@ -61,11 +61,13 @@ def _database(argv: list[str]) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("status", help="show the active storage backend and available options")
     install = subparsers.add_parser("install", help="enable PostgreSQL on the default Windows installation")
-    install.add_argument("--external", action="store_true", help="use the existing server in LIGHTHOUSE_DATABASE_URL")
+    source = install.add_mutually_exclusive_group()
+    source.add_argument("--existing", action="store_true", help="enable the saved PostgreSQL connection")
+    source.add_argument("--external", action="store_true", help="use the server in LIGHTHOUSE_DATABASE_URL")
     args = parser.parse_args(argv)
     if args.command == "install":
         print("Preparing optional PostgreSQL. This may take a few minutes.", file=sys.stderr)
-        return _print_json(install_database(external=args.external))
+        return _print_json(install_database(external=args.external, existing=args.existing))
     _, config = base_terminal._config()
     return _print_json(base_terminal._client(config).request("GET", "/v1/admin/database"))
 
@@ -153,6 +155,7 @@ Code Engine:
 Database:
   lh database status                            show the active storage backend
   lh database install                           enable private PostgreSQL on Windows
+  lh database install --existing                enable the saved connection on Windows
   lh database install --external                enable an existing PostgreSQL server on Windows
 
 Warehouse Federation:

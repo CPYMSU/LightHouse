@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Finalize', 'Validate', 'ValidateGenerated')]
-    [string]$Stage = 'Finalize'
+    [string]$Stage = 'Finalize',
+    [switch]$ExpectBasic
 )
 
 Set-StrictMode -Version Latest
@@ -100,7 +101,9 @@ function Wait-ApiHealth([int]$Seconds) {
     do {
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/healthz" -TimeoutSec 2
-            if ($health.status -eq 'ok' -and $health.instance_id -eq 'default') { return $true }
+            if ($health.status -eq 'ok' -and $health.instance_id -eq 'default') {
+                if (-not $ExpectBasic -or $health.database_mode -eq 'basic') { return $true }
+            }
         }
         catch { }
         Start-Sleep -Seconds 1
@@ -108,7 +111,7 @@ function Wait-ApiHealth([int]$Seconds) {
     return $false
 }
 
-function Show-StartupDiagnostics([string]$InstallRoot) {
+function Show-StartupDiagnostics([string]$InstallRoot, [bool]$IncludePostgres) {
     $logDir = Join-Path $InstallRoot 'logs'
     try {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -117,13 +120,14 @@ function Show-StartupDiagnostics([string]$InstallRoot) {
         if ($info) { Write-Host "Scheduled Task last result: $($info.LastTaskResult)" -ForegroundColor Yellow }
     }
     catch { }
-    foreach ($name in @(
+    $logNames = @(
         'startup-error.log',
         'startup-direct-error.log',
         'server.log',
-        'server-error.log',
-        'postgres.log'
-    )) {
+        'server-error.log'
+    )
+    if ($IncludePostgres) { $logNames += 'postgres.log' }
+    foreach ($name in $logNames) {
         $path = Join-Path $logDir $name
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             Write-Host "--- $name ---" -ForegroundColor Yellow
@@ -202,6 +206,7 @@ $ConfigFile = Join-Path $InstallRoot 'config.json'
 $Config = Read-JsonConfig $ConfigFile
 if (-not $Config.ContainsKey('port')) { Fail 'application installation did not provide the default instance port' }
 $ApiPort = [int]$Config['port']
+$includePostgresDiagnostics = -not $ExpectBasic -and $Config['database_enabled'] -eq $true -and [bool]$Config['database_url']
 
 $AppDir = Join-Path $InstallRoot 'app'
 $VenvPython = Join-Path $InstallRoot 'venv\Scripts\python.exe'
@@ -278,20 +283,24 @@ if (-not (Wait-ApiHealth 20)) {
 }
 
 if (-not (Wait-ApiHealth 45)) {
-    Show-StartupDiagnostics $InstallRoot
-    Fail "LightHouse did not become healthy on port $ApiPort after Scheduled Task and direct-start checks"
+    Show-StartupDiagnostics $InstallRoot $includePostgresDiagnostics
+    $modeRequirement = if ($ExpectBasic) { ' in basic mode' } else { '' }
+    Fail "LightHouse did not become healthy on port $ApiPort$modeRequirement after Scheduled Task and direct-start checks"
 }
 
 $previousConfig = $env:LIGHTHOUSE_CONFIG
+$previousPythonUtf8 = $env:PYTHONUTF8
 try {
     $env:LIGHTHOUSE_CONFIG = $ConfigFile
+    $env:PYTHONUTF8 = '1'
     & $LhExe doctor
     if ($LASTEXITCODE -ne 0) {
-        Show-StartupDiagnostics $InstallRoot
+        Show-StartupDiagnostics $InstallRoot $includePostgresDiagnostics
         Fail 'LightHouse doctor reported an installation failure'
     }
 }
 finally {
+    $env:PYTHONUTF8 = $previousPythonUtf8
     if ($null -eq $previousConfig) {
         Remove-Item Env:LIGHTHOUSE_CONFIG -ErrorAction SilentlyContinue
     }

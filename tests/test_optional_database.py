@@ -13,7 +13,7 @@ from lighthouse.provider import AgentDecision
 HEADERS = {"Authorization": "Bearer " + "x" * 32}
 
 
-def test_windows_default_uses_basic_mode_and_preserves_a_configured_database(monkeypatch):
+def test_windows_uses_saved_database_only_after_explicit_activation(monkeypatch):
     monkeypatch.setattr(config, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(config, "control_api_key", lambda: "x" * 32)
     monkeypatch.setattr(config, "model_api_key", lambda: "")
@@ -25,6 +25,15 @@ def test_windows_default_uses_basic_mode_and_preserves_a_configured_database(mon
     monkeypatch.setenv("LIGHTHOUSE_DATABASE_URL", "postgresql://another")
     assert Settings.from_env().database_mode == "basic"
     local.update(database_url="postgresql://private", database_managed=True)
+    legacy = Settings.from_env()
+    assert legacy.database_mode == "basic"
+    assert not legacy.database_managed
+    assert legacy.database_status()["configured"]
+    assert "--existing" in legacy.database_status()["next_step"]
+    local["database_enabled"] = False
+    assert Settings.from_env().database_mode == "basic"
+
+    local["database_enabled"] = True
     settings = Settings.from_env()
     assert settings.database_url == "postgresql://private"
     assert settings.database_managed
@@ -112,12 +121,15 @@ def test_windows_startup_database_failure_keeps_api_available(monkeypatch, caplo
 def test_open_terminal_preserves_database_activated_in_another_shell(tmp_path, monkeypatch):
     path = tmp_path / "config.json"
     monkeypatch.setenv("LIGHTHOUSE_CONFIG", str(path))
-    terminal.legacy.save_config(path, {"database_url": "postgresql://active", "database_managed": True})
+    terminal.legacy.save_config(path, {
+        "database_url": "postgresql://active", "database_enabled": True, "database_managed": True,
+    })
 
     terminal._save({"workspace": "open-project", "active_database_mode": "basic"})
 
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "workspace": "open-project",
         "database_url": "postgresql://active",
+        "database_enabled": True,
         "database_managed": True,
     }
