@@ -425,21 +425,7 @@ class AdaptiveEngineeringMixin:
 
     @staticmethod
     def _auto_scope_allows(run, operation: dict[str, Any]) -> bool:
-        if not run.auto_confirm or not isinstance(run.auto_scope, dict):
-            return False
-        scope = run.auto_scope
-        value = operation.get("operation") or {}
-        if not scope.get("run_wide"):
-            return AgentRuntime._auto_scope_allows(run, operation)
-        target_ids = set(scope.get("target_ids") or [])
-        allowed_capabilities = set(scope.get("allowed_capabilities") or [])
-        allowed_kernels = set(scope.get("allowed_kernels") or [])
-        return (
-            value.get("workspace_id") == scope.get("workspace_id")
-            and value.get("target_id") in target_ids
-            and ("*" in allowed_capabilities or value.get("capability") in allowed_capabilities)
-            and (not allowed_kernels or value.get("kernel") in allowed_kernels)
-        )
+        return AgentRuntime._auto_scope_allows(run, operation)
 
     def _dispatch_tool(self, run, decision, step_number: int):
         operation = super()._dispatch_tool(run, decision, step_number)
@@ -448,10 +434,10 @@ class AdaptiveEngineeringMixin:
         value = operation.get("operation") or {}
         if value.get("status") != OperationStatus.AWAITING_CONFIRMATION.value:
             return operation
-        if not self._auto_scope_allows(run, operation):
+        if self._auto_scope_for_operation(run, operation) is None:
             return operation
         capability = self.kernel.registry.get(str(value.get("capability") or ""))
-        if capability.confirmation not in {ConfirmationMode.EXPLICIT, ConfirmationMode.PASSKEY}:
+        if capability.confirmation != ConfirmationMode.EXPLICIT:
             return operation
         self.repository.append_agent_step(
             run.id,
@@ -505,7 +491,7 @@ class AdaptiveEngineeringMixin:
             pending = self.kernel.snapshot(run.pending_operation_id)
             status = OperationStatus(pending["operation"]["status"])
             if status == OperationStatus.AWAITING_CONFIRMATION:
-                if self._auto_scope_allows(run, pending):
+                if self._auto_scope_for_operation(run, pending) is not None:
                     pending = self.kernel.confirm(run.pending_operation_id, actor=run.actor)
                     status = OperationStatus(pending["operation"]["status"])
                 else:

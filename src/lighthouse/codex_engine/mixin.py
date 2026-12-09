@@ -48,7 +48,7 @@ class CodexEngineMixin:
         manager = self._codex_manager()
         selected = requested
         if requested == CodeEngineMode.AUTO.value:
-            selected = "codex" if manager.available() else "native"
+            selected = "native" if getattr(self, "code_foundry_mode", "off") == "on" else ("codex" if manager.available() else "native")
         elif requested in {"codex", "hybrid", "shadow"} and not manager.available():
             selected = "native"
             self.repository.append_agent_step(
@@ -82,7 +82,8 @@ class CodexEngineMixin:
                 approval=ApprovalPolicy.NEVER,
                 network_access=False,
             )
-        auto = bool(run.auto_confirm)
+        scope = run.auto_scope or {}
+        auto = bool(run.auto_confirm and scope.get("engine") == "codex" and scope.get("thread_id"))
         approval = ApprovalPolicy.NEVER if auto else ApprovalPolicy.ON_REQUEST
         return EnginePolicy(
             sandbox=SandboxMode.WORKSPACE_WRITE,

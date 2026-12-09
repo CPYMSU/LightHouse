@@ -301,7 +301,7 @@ class LightHouseBrain(AgentRuntime):
             if (
                 operation["operation"]["status"] == OperationStatus.AWAITING_CONFIRMATION.value
                 and capability.confirmation == ConfirmationMode.EXPLICIT
-                and self._auto_scope_allows(run, operation)
+                and self._auto_scope_for_operation(run, operation) is not None
             ):
                 self.repository.append_agent_step(
                     run.id,
