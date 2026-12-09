@@ -173,16 +173,41 @@ def test_simple_terminal_keeps_model_key_permissions_and_actionable_failures(ter
     def choose_permission(*args, choices, **kwargs):
         assert "/v1/operations/write-1/confirm-deferred" not in [path for _, path, _ in api.calls]
         choices_seen.extend(choices)
-        return "once"
+        return "2"
 
     monkeypatch.setattr(terminal, "model_key", rotate_key)
     monkeypatch.setattr(Prompt, "ask", choose_permission)
     output = run("Write the file", "Fail the request", "/model-key", "Read again")
 
     assert model_key_calls == [True]
-    assert set(choices_seen) == {"once", "auto", "deny"}
+    assert choices_seen == ["1", "2", "3"]
     assert ("POST", "/v1/operations/write-1/confirm-deferred", {"actor": "operator"}) in api.calls
     assert "result.txt" in output
     assert output.count("Run /model-key and try again") == 1
     assert "Answer for Read again." in output
     assert "Model key updated in the test store." in output
+
+
+def test_pasted_permission_menu_stays_out_of_task_history(terminal_flow):
+    run, api, _ = terminal_flow
+    transcript = (
+        "› [once] Allow once  [auto] Auto-approve this Run  [deny] Deny\n"
+        "PERMISSION [once/auto/deny] (once): auto\n"
+        "Run-wide approval is active."
+    )
+    output = run(transcript, "Create an HTML file")
+
+    assert "Choose a number when the permission menu is open." in output
+    assert list(api.runs.values()) == ["Create an HTML file"]
+
+
+def test_init_desktop_uses_verified_directory_in_following_task(terminal_flow, tmp_path, monkeypatch):
+    run, api, config_path = terminal_flow
+    desktop = tmp_path / "Redirected Desktop"
+    desktop.mkdir()
+    monkeypatch.setattr(terminal, "local_desktop_path", lambda: desktop)
+
+    run("/init desktop", "Create a file on my desktop")
+
+    assert terminal.legacy.load_config(config_path)["project_path"] == str(desktop.resolve())
+    assert any(target["config"]["default_cwd"] == str(desktop.resolve()) for target in api.targets)

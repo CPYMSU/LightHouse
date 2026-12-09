@@ -62,8 +62,10 @@ def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
         ui.notice(
             "Commands",
             "/new  Start a new conversation\n"
+            "/init desktop  Use your Desktop as the workspace\n"
             "/view simple|detailed  Choose the display\n"
             "/status  Check LightHouse\n"
+            "/login  Choose a model provider and model\n"
             "/model-key  Replace the model API key\n"
             "/database  Check PostgreSQL setup\n"
             "/exit  Close LightHouse",
@@ -82,6 +84,7 @@ def _help_command(ui: ObservatoryTerminal, *, compact: bool) -> None:
         "/steer <direction>  Give the latest Run new direction\n"
         "/auto on|off  Enable or hide Run-wide authorization at the first action\n"
         "/database  Check PostgreSQL setup\n"
+        "/login  Choose a model provider and model\n"
         "/model-key  Replace the model API key",
         tone="cyan",
     )
@@ -288,6 +291,7 @@ def run_task(
     config: dict[str, Any] | None = None,
     ui: ObservatoryTerminal | None = None,
     new_conversation: bool = False,
+    project_path: Path | None = None,
 ) -> int:
     task = str(task or "").strip()
     if not task:
@@ -302,7 +306,7 @@ def run_task(
     ui.set_observe_mode(observe_mode(config), announce=False)
     client = client or base._client(config)
     with ui.busy("Opening workspace" if compact else "WORKSPACE / RESOLVE KERNELS + COGNITIVE FIELD"):
-        base.ensure_workspace(client, config, Path.cwd().resolve())
+        base.ensure_workspace(client, config, project_path or Path.cwd())
     durable._scan_memory(client, config, ui)
     actor = str(config.get("actor") or getpass.getuser())
     if not compact:
@@ -428,6 +432,15 @@ def interactive() -> int:
             return 0
         if not line:
             continue
+        first_line = line.splitlines()[0].strip().removeprefix("› ").strip()
+        if " ".join(first_line.split()) in {
+            "[once] Allow once [auto] Auto-approve this Run [deny] Deny",
+            "[once] Allow once [deny] Deny",
+            "1 Auto-approve this Run 2 Allow this action 3 Deny",
+            "1 Allow this action 2 Deny",
+        }:
+            ui.notice("Permission menu", "Choose a number when the permission menu is open.", tone="amber")
+            continue
         if line in {"/exit", "/quit"}:
             return 0
         if line == "/clear":
@@ -492,7 +505,11 @@ def interactive() -> int:
                 base._save(config)
                 ui.notice("KERNEL PROFILE", f"Active mode changed to {requested.upper()}.", tone="cyan")
         elif line.startswith("/init"):
-            base.init_project(line[len("/init"):].strip() or os.getcwd(), ui=ui)
+            try:
+                base.init_project(line[len("/init"):].strip() or os.getcwd(), ui=ui)
+            except (legacy.CLIError, OSError, ValueError) as exc:
+                ui.error(str(exc))
+                continue
             _path, config = base._config()
             client = base._client(config)
             ui.set_observe_mode(observe_mode(config), announce=False)
@@ -506,9 +523,15 @@ def interactive() -> int:
             except legacy.CLIError as exc:
                 ui.error(str(exc))
         elif line == "/login":
-            base.login(ui=ui)
-            _path, config = base._config()
-            client = base._client(config)
+            try:
+                base.login(ui=ui)
+                _path, updated = base._config()
+                client = base._client(updated)
+                if "active_database_mode" in config:
+                    updated["active_database_mode"] = config["active_database_mode"]
+                config = updated
+            except (legacy.CLIError, OSError, ValueError) as exc:
+                ui.error(str(exc))
         elif line.startswith("/receipt "):
             operation_id = line.split(maxsplit=1)[1]
             with ui.busy("RECEIPT / LOAD"):
@@ -527,7 +550,10 @@ def interactive() -> int:
             ui.section("EXACT COMMAND", command)
             legacy.main(argv)
         else:
-            run_task(line, client=client, config=config, ui=ui)
+            run_task(
+                line, client=client, config=config, ui=ui,
+                project_path=Path(config.get("project_path") or current_project),
+            )
 
 
 def main(argv: list[str] | None = None) -> int:

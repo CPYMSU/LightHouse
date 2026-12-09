@@ -118,3 +118,50 @@ def test_auto_authorization_returns_to_live_polling_instead_of_blocking_one_requ
     assert "/v1/operations/operation-1/confirm-deferred" not in paths
     assert "/v1/agent/runs/run-1/advance" not in paths
     assert any("every tool start" in message for _title, message, _tone in ui.notices)
+
+
+def test_auto_authorization_renders_next_pending_operation_immediately():
+    def pending(operation_id):
+        return {
+            "run": {"id": "run-1", "status": "awaiting_confirmation"},
+            "steps": [],
+            "pending_operation": {"operation": {"id": operation_id}},
+        }
+
+    class ScopedClient:
+        def request(self, method, path, payload):
+            assert (method, path, payload) == (
+                "POST", "/v1/agent/runs/run-1/auto-authorize", {"actor": "adsin", "background": True},
+            )
+            return pending("operation-2")
+
+    ui = FakeUI()
+    choices = iter(["auto", "deny"])
+    ui.permission_choice = lambda **_: next(choices)
+    result = _drive_run(ScopedClient(), pending("operation-1"), actor="adsin", ui=ui, auto_mode_available=True)
+
+    assert result["pending_operation"]["operation"]["id"] == "operation-2"
+    assert [title for title, _, _ in ui.notices] == ["Auto approved", "PAUSED"]
+
+
+def test_worker_error_is_shown_without_silently_confirming_once():
+    pending = {"operation": {"id": "operation-1"}}
+    initial = {
+        "run": {"id": "run-1", "status": "awaiting_confirmation"},
+        "steps": [],
+        "pending_operation": pending,
+    }
+
+    class FailingClient:
+        def request(self, method, path, payload):
+            assert (method, path) == ("POST", "/v1/agent/runs/run-1/auto-authorize")
+            return {
+                **initial,
+                "steps": [{"kind": "auto_authorization_error", "payload": {"error": "Approval rejected"}}],
+            }
+
+    ui = FakeUI()
+    result = _drive_run(FailingClient(), initial, actor="adsin", ui=ui, auto_mode_available=True)
+
+    assert result["pending_operation"] == pending
+    assert ui.notices == [("Approval could not be verified", "Run run-1: Approval rejected", "amber")]

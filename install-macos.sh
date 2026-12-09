@@ -12,7 +12,6 @@ CONFIG_FILE="$INSTALL_ROOT/config.json"
 PLIST="$HOME/Library/LaunchAgents/com.cpym.su.lighthouse.plist"
 LABEL="com.cpym.su.lighthouse"
 CONTROL_SERVICE="com.cpym.su.lighthouse.control"
-MODEL_SERVICE="com.cpym.su.lighthouse.model"
 PORT_START=8787
 
 fetch_script() {
@@ -68,22 +67,6 @@ show_server_logs() {
     printf '%s\n\n' '--- end server error log ---' >&2
   fi
 }
-tty_read() {
-  local prompt="$1" value
-  printf "%s" "$prompt" > /dev/tty
-  IFS= read -r value < /dev/tty
-  printf "%s" "$value"
-}
-tty_secret() {
-  local prompt="$1" value
-  printf "%s" "$prompt" > /dev/tty
-  stty -echo < /dev/tty
-  IFS= read -r value < /dev/tty || true
-  stty echo < /dev/tty
-  printf "\n" > /dev/tty
-  printf "%s" "$value"
-}
-
 [[ "$(uname -s)" == "Darwin" ]] || fail "this installer currently supports macOS only"
 [[ -t 1 ]] || fail "run the installer from an interactive Terminal window"
 
@@ -215,37 +198,6 @@ PY
   unset CONTROL_KEY
 fi
 
-EXISTING_MODEL_BASE="$("$PYTHON" - "$CONFIG_FILE" <<'PY'
-import json, pathlib, sys
-try:
-    value = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
-except Exception:
-    value = {}
-print(value.get('model_base_url') or '')
-PY
-)"
-EXISTING_MODEL_NAME="$("$PYTHON" - "$CONFIG_FILE" <<'PY'
-import json, pathlib, sys
-try:
-    value = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
-except Exception:
-    value = {}
-print(value.get('model') or '')
-PY
-)"
-MODEL_BASE_URL="${LIGHTHOUSE_MODEL_BASE_URL:-$EXISTING_MODEL_BASE}"
-MODEL_NAME="${LIGHTHOUSE_MODEL:-$EXISTING_MODEL_NAME}"
-if [[ -z "$MODEL_BASE_URL" ]]; then MODEL_BASE_URL="$(tty_read 'Model API base URL (for example https://api.openai.com/v1): ')"; fi
-if [[ -z "$MODEL_NAME" ]]; then MODEL_NAME="$(tty_read 'Model name: ')"; fi
-if ! security find-generic-password -a "$(id -un)" -s "$MODEL_SERVICE" -w >/dev/null 2>&1; then
-  MODEL_KEY="${LIGHTHOUSE_MODEL_API_KEY:-}"
-  if [[ -z "$MODEL_KEY" ]]; then MODEL_KEY="$(tty_secret 'Model API key (hidden): ')"; fi
-  [[ -n "$MODEL_KEY" ]] || fail "model API key is required"
-  security add-generic-password -U -a "$(id -un)" -s "$MODEL_SERVICE" -w "$MODEL_KEY" >/dev/null
-  unset MODEL_KEY
-fi
-[[ -n "$MODEL_BASE_URL" && -n "$MODEL_NAME" ]] || fail "model API base URL and model name are required"
-
 launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
 for _ in {1..20}; do
   CURRENT_PORT="$("$PYTHON" - "$CONFIG_FILE" "$PORT_START" <<'PY'
@@ -290,20 +242,31 @@ if [[ "$PORT" != "$PREFERRED_PORT" ]]; then
   say "Port $PREFERRED_PORT is occupied; assigning the default LightHouse instance to $PORT"
 fi
 
-"$PYTHON" - "$CONFIG_FILE" "$DATABASE_URL" "$MODEL_BASE_URL" "$MODEL_NAME" "$PORT" <<'PY'
+"$VENV_DIR/bin/python" - "$CONFIG_FILE" "$DATABASE_URL" "$PORT" <<'PY'
 import json, os, pathlib, sys
+
+from lighthouse.secrets import MODEL_KEY_SERVICE, keychain_get, keychain_set
+
 path = pathlib.Path(sys.argv[1])
 try:
     value = json.loads(path.read_text(encoding='utf-8'))
 except Exception:
     value = {}
-port = int(sys.argv[5])
+if value.get('model_key_source') != 'saved':
+    base_url = os.environ.get('LIGHTHOUSE_MODEL_BASE_URL', '').strip()
+    model = os.environ.get('LIGHTHOUSE_MODEL', '').strip()
+    key = os.environ.get('LIGHTHOUSE_MODEL_API_KEY', '').strip()
+    if base_url:
+        value['model_base_url'] = base_url.rstrip('/')
+    if model:
+        value['model'] = model
+    if key and value.get('model_base_url') and value.get('model') and not keychain_get(MODEL_KEY_SERVICE):
+        keychain_set(MODEL_KEY_SERVICE, key)
+value.setdefault('model_json_mode', True)
+port = int(sys.argv[3])
 value.update({
     'url': f'http://127.0.0.1:{port}',
     'database_url': sys.argv[2],
-    'model_base_url': sys.argv[3].rstrip('/'),
-    'model': sys.argv[4],
-    'model_json_mode': True,
     'actor': os.environ.get('USER') or 'operator',
     'host': '127.0.0.1',
     'port': port,
@@ -392,6 +355,7 @@ fi
 
 say "LightHouse is installed."
 printf "\nDefault instance: http://127.0.0.1:%s\n\n" "$PORT"
+printf 'Choose an AI provider and model with lh login.\n\n'
 printf "Open any project and run:\n\n  cd /path/to/project\n  lh\n\n"
 printf "Open another independent instance with:\n\n  lh new\n\n"
 if ! command -v lh >/dev/null 2>&1; then

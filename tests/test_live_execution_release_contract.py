@@ -10,7 +10,7 @@ def test_auto_authorization_continues_in_background_and_returns_to_polling():
     assert "Thread(" in api
     assert '"auto_authorization_background"' in api
     assert '{"actor": actor, "background": True}' in terminal
-    assert "server-side Auto thread now continues the run" in terminal
+    assert 'current_pending.get("id")' in terminal
     assert "every tool start, result and Receipt remains visible" in terminal
     assert "test_auto_authorization_returns_to_live_polling" in Path(
         "tests/test_auto_live_execution.py"

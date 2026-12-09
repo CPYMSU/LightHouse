@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from typing import Final
+from urllib.parse import urlsplit
 
 
 CONTROL_KEY_SERVICE: Final = "com.cpym.su.lighthouse.control"
@@ -266,3 +267,26 @@ def control_api_key() -> str:
 
 def model_api_key() -> str:
     return resolve_secret("LIGHTHOUSE_MODEL_API_KEY", MODEL_KEY_SERVICE)
+
+
+def canonical_model_base_url(base_url: str) -> str:
+    base_url = base_url.strip()
+    if any(character.isspace() or ord(character) < 32 for character in base_url) or any(
+        character in base_url for character in ("\\", "?", "#")
+    ):
+        raise ValueError("Enter an HTTP(S) API URL without credentials, a query, or a fragment.")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+        raise ValueError("Enter an HTTP(S) API URL without credentials, a query, or a fragment.")
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port is not None and port != {"http": 80, "https": 443}[parsed.scheme]:
+        host = f"{host}:{port}"
+    return f"{parsed.scheme}://{host}{parsed.path.rstrip('/')}"
+
+
+def model_key_service(base_url: str) -> str:
+    endpoint = canonical_model_base_url(base_url).encode("utf-8")
+    return f"{MODEL_KEY_SERVICE}.{hashlib.sha256(endpoint).hexdigest()}"

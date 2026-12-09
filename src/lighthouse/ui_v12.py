@@ -122,18 +122,21 @@ class ObservatoryTerminal(SwissTerminal):
     def permission_choice(self, *, auto_available: bool = True) -> str:
         if not self.console.is_terminal:
             return "deny"
-        choices = ["once", "deny"]
-        message = "[once] Allow once  [deny] Deny"
-        if auto_available:
-            choices.insert(1, "auto")
-            message = "[once] Allow once  [auto] Auto-approve this Run  [deny] Deny"
-        self.console.print(Text(message, style=f"bold {PAPER}"))
-        return Prompt.ask(
-            Text("PERMISSION", style=f"bold {AMBER}"),
-            choices=choices,
-            default="once",
-            console=self.console,
-        )
+        choices = {"1": "auto", "2": "once", "3": "deny"} if auto_available else {"1": "once", "2": "deny"}
+        labels = {"auto": "Auto-approve this Run", "once": "Allow this action", "deny": "Deny"}
+        menu = "  ".join(f"{number} {labels[choice]}" for number, choice in choices.items())
+        self.console.print(Text(menu, style=f"bold {PAPER}"))
+        try:
+            selected = Prompt.ask(
+                Text("Permission", style=f"bold {AMBER}"),
+                choices=list(choices),
+                default="1" if auto_available else "2",
+                show_choices=False,
+                console=self.console,
+            )
+        except (EOFError, KeyboardInterrupt):
+            return "deny"
+        return choices[selected]
 
     def render_run(
         self,

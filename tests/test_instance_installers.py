@@ -1,4 +1,10 @@
+import json
 from pathlib import Path
+import sys
+
+import pytest
+
+from lighthouse import secrets
 
 
 def test_macos_installer_allocates_instead_of_rejecting_port_conflicts():
@@ -47,6 +53,53 @@ def test_macos_installer_repairs_lighthouse_launchd_registration():
     assert 'launchctl bootstrap "$domain" "$PLIST"' in script
     assert 'launchctl kickstart -k "$target"' in script
     assert "LightHouse service startup issue detected; repairing automatically" in script
+
+
+@pytest.mark.parametrize("model_setup", ["empty", "environment", "saved"])
+def test_macos_installer_handles_optional_model_configuration(monkeypatch, tmp_path, model_setup):
+    script = Path("install-macos.sh").read_text(encoding="utf-8")
+    assert "tty_read" not in script and "tty_secret" not in script
+    assert script.index('if ! start_lighthouse_service_with_recovery; then') < script.index("with lh login.")
+    marker = '"$VENV_DIR/bin/python" - "$CONFIG_FILE" "$DATABASE_URL" "$PORT" <<\'PY\'\n'
+    config_writer = script.split(marker, 1)[1].split("\nPY\n", 1)[0]
+    config_path = tmp_path / "config.json"
+    if model_setup == "saved":
+        config_path.write_text(json.dumps({
+            "model_key_source": "saved", "model_base_url": "https://saved.example/v1",
+            "model": "saved-model", "model_json_mode": False,
+        }), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["-", str(config_path), "postgresql://local/lighthouse", "8787"])
+    environment = {
+        "LIGHTHOUSE_MODEL_BASE_URL": "https://environment.example/v1/",
+        "LIGHTHOUSE_MODEL": "environment-model",
+        "LIGHTHOUSE_MODEL_API_KEY": "environment-key-placeholder",
+    }
+    for name, setting in environment.items():
+        if model_setup == "empty":
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, setting)
+    stored = []
+    monkeypatch.setattr(secrets, "keychain_get", lambda _service: None)
+    monkeypatch.setattr(secrets, "keychain_set", lambda service, key: stored.append((service, key)))
+
+    exec(compile(config_writer, "install-macos.sh config writer", "exec"), {})
+
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    assert config["database_url"] == "postgresql://local/lighthouse"
+    assert config["model_json_mode"] is (model_setup != "saved")
+    if model_setup == "saved":
+        assert config["model_base_url"] == "https://saved.example/v1"
+        assert config["model"] == "saved-model"
+        assert config["model_key_source"] == "saved"
+        assert stored == []
+    elif model_setup == "environment":
+        assert config["model_base_url"] == "https://environment.example/v1"
+        assert config["model"] == "environment-model"
+        assert stored == [(secrets.MODEL_KEY_SERVICE, "environment-key-placeholder")]
+    else:
+        assert "model_base_url" not in config and "model" not in config
+        assert stored == []
 
 
 def test_local_cli_recovery_is_platform_scoped_and_health_checked():

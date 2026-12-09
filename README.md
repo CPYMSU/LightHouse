@@ -91,13 +91,15 @@ API-connected features, database-connected features and Receipt-verified behavio
 Normal conversation, explanation, research, context loading and read-only Agent work
 do not display an Auto Mode card.
 
-When the first governed side effect actually needs permission, the terminal offers:
+When an action needs permission and Auto is available, choose one of the
+numbered options.
 
-```text
-[once] Allow once
-[auto] Auto-approve this Run
-[deny] Deny
-```
+1. Auto for this run. Pressing Enter selects this option.
+2. Allow this action.
+3. Deny.
+
+With Auto off, choose 1 to allow the action once or 2 to deny it. Pressing
+Enter selects Deny.
 
 A Run-scoped Auto grant is tied to the actor, Workspace, target, capability class and
 allowed roots. Scope expansion asks again. `/auto on` controls whether the action-time
@@ -276,9 +278,9 @@ The installers preserve PostgreSQL data, configuration and native secret storage
 during upgrades.
 
 Every Windows install or upgrade starts `lh` in basic mode with local system,
-desktop, and research capabilities. State in basic mode lasts until the
-background service restarts. Configure the model API during setup or later
-with `lh login` to use AI-assisted tasks.
+desktop, and research capabilities. Basic mode keeps recent conversation turns
+and verified file paths until the background service restarts. Use `/init desktop`
+to work in the current account's Desktop folder, including a redirected Desktop.
 
 Use `lh database status` or `/database` in the terminal to see the database
 options. Run `lh database install` to set up a private PostgreSQL cluster,
@@ -287,6 +289,16 @@ options. Run `lh database install` to set up a private PostgreSQL cluster,
 current PowerShell session. A successful selection applies across ordinary
 restarts. The next install or upgrade starts in basic mode again. See
 [Windows PostgreSQL setup](docs/WINDOWS_PRIVATE_DATABASE.md).
+
+## Configure a model
+
+After installation starts the local API, run `lh login` or enter `/login` in
+LightHouse. Choose the provider and model by number. For a custom provider,
+enter its API URL. Use your own provider key, which you can enter in the masked
+prompt or reuse from the operating system's secret store.
+
+Use `lh model-key` or `/model-key` to replace the selected provider's key, or
+open the guided setup again to change providers or models.
 
 ## Use
 
@@ -307,7 +319,10 @@ Useful commands:
 
 ```text
 /help
+/login
+/model-key
 /new
+/init desktop
 /reindex
 /status
 /agents
@@ -317,11 +332,6 @@ Useful commands:
 /auto on|off|status
 /exit
 ```
-
-To replace the saved model API key, run `lh model-key` or type `/model-key`
-in LightHouse. The prompt shows asterisks as you type or paste the key. Press
-Enter to save or Ctrl+C to cancel. Use `lh login` to change the model API URL
-or model name.
 
 The terminal opens in a simple view with the LightHouse mark, a prompt,
 replies, and action or approval requests. Use `/view detailed` to show the run

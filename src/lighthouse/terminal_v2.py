@@ -144,43 +144,44 @@ def _drive_run(
                 return snapshot
             operation_id = str(((pending.get("operation") or {}).get("id")) or "")
             if choice == "auto":
+                previous_step_count = len(snapshot.get("steps") or [])
                 try:
                     snapshot = client.request(
                         "POST",
                         f"/v1/agent/runs/{run_id}/auto-authorize",
                         {"actor": actor, "background": True},
                     )
+                    transition_deadline = time.monotonic() + 5.0
+                    while True:
+                        for step in (snapshot.get("steps") or [])[previous_step_count:]:
+                            if step.get("kind") == "auto_authorization_error":
+                                error = (step.get("payload") or {}).get("error") or "The server could not apply approval."
+                                raise RuntimeError(error)
+                        current_status = str((snapshot.get("run") or {}).get("status") or "")
+                        current_pending = (snapshot.get("pending_operation") or {}).get("operation") or {}
+                        if current_status != "awaiting_confirmation" or str(current_pending.get("id") or "") != operation_id:
+                            break
+                        if time.monotonic() >= transition_deadline:
+                            ui.notice("Approval pending", f"Run {run_id} is still waiting to start this action.", tone="amber")
+                            return snapshot
+                        time.sleep(0.05)
+                        snapshot = client.request("GET", f"/v1/agent/runs/{run_id}")
                     ui.notice(
-                        "AUTO MODE / RUN WIDE",
-                        "Run-wide approval is active." if compact else (
-                            "Confirmed once. Later governed operations continue automatically, "
+                        "Auto approved",
+                        "Approval applied to this scope." if compact else (
+                            "Approved actions in this scope continue automatically, "
                             "while every tool start, result and Receipt remains visible."
                         ),
                         tone="green",
                     )
-                    transition_deadline = time.monotonic() + 5.0
-                    while time.monotonic() < transition_deadline:
-                        current_status = str((snapshot.get("run") or {}).get("status") or "")
-                        if current_status != "awaiting_confirmation":
-                            break
-                        time.sleep(0.05)
-                        snapshot = client.request("GET", f"/v1/agent/runs/{run_id}")
-                    if str((snapshot.get("run") or {}).get("status") or "") == "awaiting_confirmation":
-                        ui.notice(
-                            "AUTO MODE",
-                            "Authorization is still being applied. The Run remains durable; retry with its Run ID if the control plane was interrupted.",
-                            tone="amber",
-                        )
-                        return snapshot
-                    # The server-side Auto thread now continues the run. Return to
-                    # the normal poll/render loop instead of blocking on one HTTP call.
                     continue
                 except Exception as exc:
                     ui.notice(
-                        "AUTO MODE",
-                        f"Run-wide authority could not be granted; this operation will be allowed once: {exc}",
+                        "Approval could not be verified",
+                        f"Run {run_id}: {exc}",
                         tone="amber",
                     )
+                    return snapshot
             try:
                 client.request(
                     "POST",

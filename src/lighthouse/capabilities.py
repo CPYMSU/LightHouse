@@ -205,7 +205,7 @@ DEFAULT_CAPABILITIES: tuple[Capability, ...] = (
     ),
     _cap(
         "desktop.file.open.v1", "desktop open file",
-        "Open a project file with its default macOS application or an allowed browser",
+        "Open an existing project file on Windows or macOS with its default application or an allowed browser",
         KernelMode.DESKTOP, "desktop", "open_file", Risk.LOW, ConfirmationMode.DIRECT, False,
         aliases=("open html", "preview file", "打開文件", "打開 html", "預覽網頁"),
         arguments={
