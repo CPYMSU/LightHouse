@@ -2,6 +2,7 @@ import ctypes
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 from unittest.mock import Mock
 
 import httpx
@@ -74,8 +75,17 @@ def test_launch_is_scoped_and_reuses_exact_verified_child(tmp_path, monkeypatch)
         assert "fixture-provider-key" not in config
         assert env["OPENCODE_PASSWORD"] not in config
         assert env["LIGHTHOUSE_OPENCODE_PROXY_KEY"] not in config
-        model = json.loads(config)["providers"]["lighthouse"]["models"][service.model_id]
+        settings = json.loads(config)
+        model = settings["providers"]["lighthouse"]["models"][service.model_id]
         assert model["capabilities"] == {"tools": True}
+        assert set(settings["mcp"]["servers"]) == {"lighthouse_research"}
+        research = settings["mcp"]["servers"]["lighthouse_research"]
+        assert research["command"] == [sys.executable, "-I", "-B", "-m", "lighthouse.opencode_research"]
+        assert Path(research["cwd"]) == config_path.parent
+        assert [policy for policy in settings["policies"] if policy["action"] == "mcp.use"] == [
+            {"action": "mcp.use", "resource": "*", "effect": "deny"},
+            {"action": "mcp.use", "resource": "lighthouse_research", "effect": "allow"},
+        ]
         assert connector.call_args.args == (f"http://127.0.0.1:{args[0][-1]}", env["OPENCODE_PASSWORD"])
         assert connector.return_value.models.call_count == 2
     finally:

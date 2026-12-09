@@ -25,6 +25,7 @@ from .config import Settings
 from .instances import lighthouse_home
 from .opencode_client import OpenCodeClient, OpenCodeClientError
 from .opencode_install import OPENCODE_VERSION, managed_opencode_path
+from .opencode_research import RESEARCH_MCP_ACTIONS, RESEARCH_MCP_SERVER
 
 
 _HOST = "127.0.0.1"
@@ -216,7 +217,7 @@ class _ModelRequest(BaseHTTPRequestHandler):
                 self._error(502, "LightHouse could not reach the selected model provider.")
 
 
-def _config(model: str, proxy_origin: str) -> dict[str, object]:
+def _config(model: str, proxy_origin: str, working_directory: Path) -> dict[str, object]:
     return {
         "model": f"{_MODEL_PROVIDER}/{model}",
         "providers": {
@@ -232,9 +233,18 @@ def _config(model: str, proxy_origin: str) -> dict[str, object]:
         "snapshots": False,
         "formatter": False,
         "lsp": False,
+        "mcp": {"servers": {RESEARCH_MCP_SERVER: {
+            "type": "local",
+            "command": [sys.executable, "-I", "-B", "-m", "lighthouse.opencode_research"],
+            "cwd": str(working_directory),
+            "protocol": "legacy",
+            "codemode": False,
+            "timeout": {"startup": 10000, "execution": 25000},
+        }}},
         "permissions": [
             {"action": "*", "resource": "*", "effect": "deny"},
-            *({"action": tool, "resource": "*", "effect": "allow"} for tool in ("read", "glob", "grep")),
+            *({"action": tool, "resource": "*", "effect": "allow"}
+              for tool in ("read", "glob", "grep", *RESEARCH_MCP_ACTIONS)),
             *({"action": tool, "resource": "*", "effect": "ask"} for tool in ("edit", "shell")),
         ],
         "policies": [
@@ -243,7 +253,7 @@ def _config(model: str, proxy_origin: str) -> dict[str, object]:
                 "plugin.use", "mcp.use", "skill.use", "integration.connect", "websearch.use",
                 "experimental.permission.save", "experimental.server.pair",
             )
-        ] + [
+        ] + [{"action": "mcp.use", "resource": RESEARCH_MCP_SERVER, "effect": "allow"}] + [
             {"action": "tool.use", "resource": f"{tool}:*", "effect": "deny"}
             for tool in ("external_directory", "execute", "opencode_worktree_*")
         ] + [
@@ -417,7 +427,7 @@ class OpenCodeService:
             self._proxy = _ModelProxy(self._settings)
             stage = "write_config"
             config = temporary / "opencode.json"
-            config.write_text(json.dumps(_config(self.model_id, self._proxy.origin)), encoding="utf-8")
+            config.write_text(json.dumps(_config(self.model_id, self._proxy.origin, temporary)), encoding="utf-8")
             stage = "child_environment"
             password = secrets.token_urlsafe(32)
             env = _child_env(profile, temporary, config, password, self._proxy.token)

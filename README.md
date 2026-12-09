@@ -337,6 +337,10 @@ changing how LightHouse plans, grants access and executes tools.
 
 ## Use
 
+Ask for current public information or today's headlines directly in the terminal.
+LightHouse can search for public sources and return links with publication times
+for news. Search works in Basic mode without a separate search API key.
+
 ```text
 cd /path/to/project
 lh

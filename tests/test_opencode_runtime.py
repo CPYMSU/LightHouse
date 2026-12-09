@@ -14,6 +14,7 @@ import pytest
 from lighthouse.agent_adapter import AgentRepositoryAdapter
 from lighthouse.agent_store import InMemoryAgentStore
 from lighthouse.models import Target, TargetKind, Workspace
+from lighthouse.opencode_research import RESEARCH_MCP_ACTIONS
 from lighthouse.opencode_runtime import OpenCodeAgentRuntime
 from lighthouse.opencode_service import OpenCodeServiceError
 
@@ -30,6 +31,7 @@ class Engine:
         self.requests = {}
         self.submitted = []
         self.responses = []
+        self.permission_updates = []
         self.cancelled = []
         self.state = RLock()
         self.launch = Event()
@@ -52,13 +54,17 @@ class Engine:
         assert any(rule["action"] == "shell" and rule["effect"] == "ask" for rule in permissions)
         with self.state:
             session_id = f"ses_{len(self.sessions) + 1}"
-            record = {"id": session_id, "location": {"directory": str(cwd)}}
+            record = {"id": session_id, "location": {"directory": str(cwd)}, "permissions": list(permissions)}
             self.sessions[session_id] = record
             self.log[session_id] = []
             return record
 
     def session(self, session_id):
         return self.sessions[session_id]
+
+    def update_session_permissions(self, session_id, permissions):
+        self.permission_updates.append((session_id, permissions))
+        self.sessions[session_id]["permissions"] = permissions
 
     def prompt(self, session_id, text, *, message_id):
         with self.state:
@@ -451,6 +457,10 @@ def test_completed_snapshots_and_conversation_survive_runtime_replacement(tmp_pa
     engine.record(session_id, *final("Durable answer"))
     wait_status(original, run_id, "succeeded")
     original.shutdown()
+    # Existing sessions from earlier releases have no search actions.
+    old_rules = [rule for rule in engine.sessions[session_id]["permissions"]
+                 if rule["action"] not in RESEARCH_MCP_ACTIONS]
+    engine.sessions[session_id]["permissions"] = old_rules
 
     new = runtime_for(engine, tmp_path, workspace_id="replacement")
     try:
@@ -463,6 +473,9 @@ def test_completed_snapshots_and_conversation_survive_runtime_replacement(tmp_pa
         )
         wait_status(new, second["run"]["id"], "running")
         assert engine.submitted[-1][0] == session_id
+        assert engine.permission_updates == [(session_id, old_rules + [
+            {"action": action, "resource": "*", "effect": "allow"} for action in RESEARCH_MCP_ACTIONS
+        ])]
         engine.request(session_id, "per_after_restart", "edit", ["after.txt"])
         eventually(lambda: len(engine.responses) == 2)
         assert engine.responses[-1] == (session_id, "per_after_restart", "once")
