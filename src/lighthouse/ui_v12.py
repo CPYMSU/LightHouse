@@ -7,10 +7,11 @@ from typing import Any
 from rich import box
 from rich.console import Group
 from rich.panel import Panel
-from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
+from .approval_keys import read_approval_key
+from .run_permissions import CONVERSATION_SCOPE
 from .ui import (
     AMBER,
     CYAN,
@@ -30,6 +31,20 @@ from .ui import (
 _ACTIVE = {"leased", "running", "waiting_dependency", "waiting_confirmation"}
 _TERMINAL = {"succeeded", "failed", "cancelled", "superseded"}
 _OBSERVE_MODES = {"off", "focus", "balanced", "verbose"}
+_APPROVAL_ACTIONS = {
+    "desktop.app.open.v1": "Open app",
+    "desktop.file.open.v1": "Open file",
+    "opencode.edit": "Edit files",
+    "opencode.read": "Read files",
+    "opencode.shell": "Run terminal command",
+    "system.directory.create.v1": "Create folder",
+    "system.file.patch.v1": "Apply patch",
+    "system.file.write.v1": "Write file",
+    "system.service.restart.v1": "Restart service",
+    "system.shell.exec.v1": "Run terminal command",
+    "system.test.run.v1": "Run tests",
+}
+_APPROVAL_FIELDS = {"cwd": "Working folder", "workdir": "Working folder", "resources": "Files"}
 _PHASE_STYLE = {
     "understanding": CYAN,
     "investigating": CYAN,
@@ -40,6 +55,18 @@ _PHASE_STYLE = {
     "recovering": RED,
     "completing": GREEN,
 }
+
+
+def _approval_action_name(capability: str) -> str:
+    parts = capability.split(".")
+    if len(parts) > 1 and parts[-1].startswith("v") and parts[-1][1:].isdigit():
+        parts.pop()
+    name = " ".join(parts[1:] or parts).replace("_", " ").capitalize()
+    return _approval_literal(name) if name else "Approve operation"
+
+
+def _approval_literal(value: str) -> str:
+    return "".join(char if char == "\n" or char.isprintable() else ascii(char)[1:-1] for char in value)
 
 
 class ObservatoryTerminal(SwissTerminal):
@@ -106,6 +133,59 @@ class ObservatoryTerminal(SwissTerminal):
             self.notice("Input required", message, tone="amber")
         return self.console.input(Text("› ", style=f"bold {AMBER}")).strip()
 
+    def confirmation(self, pending: dict[str, Any]) -> None:
+        if not self.compact:
+            super().confirmation(pending)
+            return
+        operation = pending.get("operation")
+        if not isinstance(operation, dict):
+            operation = pending
+        envelope = operation.get("envelope")
+        arguments = envelope.get("arguments") if isinstance(envelope, dict) else None
+        arguments = arguments if isinstance(arguments, dict) else {}
+        capability = str(operation.get("capability") or "")
+        title = _APPROVAL_ACTIONS.get(capability) or _approval_action_name(capability)
+        self.console.print(Text(title, style=f"bold {AMBER}", overflow="fold"))
+
+        command = arguments.get("command")
+        has_command = isinstance(command, str) and bool(command)
+        if has_command:
+            self._approval_field("", command)
+        for name, value in arguments.items():
+            if (name == "command" and has_command) or (name == "action" and capability.startswith("opencode.")):
+                continue
+            if capability == "opencode.shell" and name == "resources" and value == [command]:
+                continue
+            label = _APPROVAL_FIELDS.get(name, name.replace("_", " ").capitalize())
+            if name == "resources" and isinstance(value, list) and all(isinstance(path, str) for path in value):
+                value = "\n".join(value)
+            if capability == "system.file.write.v1" and name == "content" and isinstance(value, str):
+                if len(value) > 160 or value.count("\n") > 3:
+                    preview = "\n".join(value.split("\n", 3)[:3])[:160]
+                    value = f"{preview}…\n{len(value):,} characters. /view detailed shows the full content."
+            self._approval_field(label, value)
+
+        summary = pending.get("auto_summary")
+        if isinstance(summary, str) and summary:
+            self._approval_scope(summary, pending.get("auto_scope_kind"), arguments)
+
+    def _approval_scope(self, summary: str, kind: Any, arguments: dict[str, Any]) -> None:
+        description, separator, roots = summary.rpartition(" Workspace: ")
+        if kind != CONVERSATION_SCOPE or not separator:
+            self._approval_field("Approval scope", summary)
+            return
+        self._approval_field("", description)
+        if roots and roots not in (arguments.get("workdir"), arguments.get("cwd")):
+            self._approval_field("Workspace", roots)
+
+    def _approval_field(self, label: str, value: Any) -> None:
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        text = Text(overflow="fold", no_wrap=False)
+        text.append(f"{label}  " if label else "  ", style=f"bold {INK_3}")
+        text.append(_approval_literal(value), style=PAPER)
+        self.console.print(text, soft_wrap=False)
+
     def set_observe_mode(self, mode: str, *, announce: bool = True) -> str:
         requested = str(mode or "balanced").strip().lower()
         if requested not in _OBSERVE_MODES:
@@ -125,21 +205,11 @@ class ObservatoryTerminal(SwissTerminal):
         if not self.console.is_terminal:
             return "deny"
         choices = {"1": "auto", "2": "once", "3": "deny"} if auto_available else {"1": "once", "2": "deny"}
-        label = "Allow this conversation" if conversation else "Auto-approve this Run"
-        labels = {"auto": label, "once": "Allow this action", "deny": "Deny"}
-        menu = "  ".join(f"{number} {labels[choice]}" for number, choice in choices.items())
+        labels = {"auto": "This conversation" if conversation else "This run", "once": "Once", "deny": "Deny"}
+        menu = "  ".join(f"[{number}] {labels[choice]}" for number, choice in choices.items())
         self.console.print(Text(menu, style=f"bold {PAPER}"))
-        try:
-            selected = Prompt.ask(
-                Text("Permission", style=f"bold {AMBER}"),
-                choices=list(choices),
-                default="1" if auto_available and not conversation else "2",
-                show_choices=False,
-                console=self.console,
-            )
-        except (EOFError, KeyboardInterrupt):
-            return "deny"
-        return choices[selected]
+        selected = read_approval_key(choices.keys())
+        return choices.get(selected or "", "deny")
 
     def render_run(
         self,

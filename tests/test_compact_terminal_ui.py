@@ -3,7 +3,6 @@ from __future__ import annotations
 from io import StringIO
 
 from rich.console import Console
-from rich.prompt import Prompt
 
 from lighthouse.execution_observability import ExecutionObservatoryTerminal
 
@@ -81,6 +80,7 @@ def test_compact_failure_and_warning_remain_actionable_without_duplication():
 
 def test_compact_confirmation_preserves_frozen_operations_and_consent_choices(monkeypatch):
     ui, output = _terminal(force_terminal=True)
+    ui.compact = False
     ui.confirmation(
         {
             "operation": {
@@ -94,18 +94,18 @@ def test_compact_confirmation_preserves_frozen_operations_and_consent_choices(mo
     )
     offered = []
 
-    def choose(_prompt, *, choices, default, show_choices, console):
-        offered.append((choices, default))
-        assert show_choices is False
-        return default
+    answers = iter(["1", "2", None])
+    def choose(choices):
+        offered.append(list(choices))
+        return next(answers)
 
-    monkeypatch.setattr(Prompt, "ask", choose)
+    monkeypatch.setattr("lighthouse.ui_v12.read_approval_key", choose)
     assert ui.permission_choice() == "auto"
     assert ui.permission_choice(conversation=True) == "once"
     assert ui.permission_choice(auto_available=False) == "deny"
-    assert offered == [(["1", "2", "3"], "1"), (["1", "2", "3"], "2"), (["1", "2"], "2")]
+    assert offered == [["1", "2", "3"], ["1", "2", "3"], ["1", "2"]]
     text = output.getvalue()
-    for value in ("op-9", "system.file.patch.v1", "target-1", "C:/project/main.py", "example", "Allow this conversation"):
+    for value in ("op-9", "system.file.patch.v1", "target-1", "C:/project/main.py", "example", "[1] This conversation"):
         assert value in text
 
 

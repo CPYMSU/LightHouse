@@ -284,7 +284,10 @@ class SwissTerminal:
         contents: list[Any] = [meta]
         arguments = envelope.get("arguments") if isinstance(envelope, dict) else None
         if arguments:
-            contents.extend([Text(""), Text("FROZEN ARGUMENTS", style=f"bold {INK_4}"), JSON.from_data(arguments)])
+            frozen = JSON.from_data(arguments)
+            frozen.text.no_wrap = False
+            frozen.text.overflow = "fold"
+            contents.extend([Text(""), Text("FROZEN ARGUMENTS", style=f"bold {INK_4}"), frozen])
         self.console.print(Panel(Group(*contents), title=Text("CONFIRM / FROZEN OPERATION", style=f"bold {RED}"), subtitle=Text("NO WRITE HAS OCCURRED", style=INK_4), border_style=RED, box=box.SQUARE, padding=(1, 2)))
 
     def confirm(self) -> bool:

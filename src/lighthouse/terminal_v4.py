@@ -442,6 +442,9 @@ def interactive() -> int:
             "[once] Allow once [deny] Deny",
             "1 Auto-approve this Run 2 Allow this action 3 Deny",
             "1 Allow this conversation 2 Allow this action 3 Deny",
+            "[1] This conversation [2] Once [3] Deny",
+            "[1] This run [2] Once [3] Deny",
+            "[1] Once [2] Deny",
             "1 Allow this action 2 Deny",
         }:
             ui.notice("Permission menu", "Choose a number when the permission menu is open.", tone="amber")
