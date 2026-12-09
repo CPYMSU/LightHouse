@@ -72,7 +72,10 @@ class _ModelProxy(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(32)
         self.authorization = b"Bearer " + self.token.encode("ascii")
         super().__init__((_HOST, 0), _ModelRequest)
-        self.http = httpx.Client(timeout=settings.model_timeout, follow_redirects=False, trust_env=False)
+        self.http = httpx.Client(
+            timeout=settings.model_timeout, follow_redirects=False, trust_env=False,
+            transport=httpx.HTTPTransport(retries=1, trust_env=False),
+        )
         self.thread = Thread(target=self.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.thread.start()
 

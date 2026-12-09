@@ -274,13 +274,21 @@ retries the original request once.
 irm https://raw.githubusercontent.com/CPYMSU/LightHouse/main/install-windows.ps1 | iex
 ```
 
+In PowerShell, change to the folder you want to work in and run `lh`.
+If you still need to configure a model, run `lh login` or enter `/login` inside
+LightHouse.
+
 The installers preserve PostgreSQL data, configuration and native secret storage
 during upgrades.
 
-Every Windows install or upgrade starts `lh` in basic mode with local system,
-desktop, and research capabilities. Basic mode keeps recent conversation turns
-and verified file paths until the background service restarts. Use `/init desktop`
-to work in the current account's Desktop folder, including a redirected Desktop.
+Every Windows install or upgrade starts the local API in Basic mode. The installer
+sets up OpenCode by default and reuses an existing verified managed copy. It
+respects an explicitly selected native engine or custom OpenCode executable.
+If OpenCode cannot be downloaded or verified, LightHouse starts with the native
+engine. Run the same PowerShell installer again to retry OpenCode setup.
+
+Use `/init desktop` to work in the current account's Desktop folder, including
+a redirected Desktop.
 
 Use `lh database status` or `/database` in the terminal to see the database
 options. Run `lh database install` to set up a private PostgreSQL cluster,
@@ -300,13 +308,12 @@ prompt or reuse from the operating system's secret store.
 Use `lh model-key` or `/model-key` to replace the selected provider's key, or
 open the guided setup again to change providers or models.
 
-### OpenCode engine preview
+### OpenCode engine
 
-After `lh login`, run `lh engine install` on the default Windows or macOS Basic
-installation. LightHouse downloads and verifies the pinned OpenCode release,
-starts a private loopback service, and keeps the existing `lh` terminal.
-Use `lh engine probe` to check startup or `lh engine disable` to switch back.
-An existing OpenCode v2.5.0 executable can be selected with
+The Windows installer sets up OpenCode automatically. On the default Windows or
+macOS Basic instance, run `lh login` and then `lh engine install` to set it up
+manually. Use `lh engine probe` to check startup or `lh engine disable` to select
+the native engine. To use an existing OpenCode v2.5.0 executable, run
 `lh engine enable --binary PATH`.
 
 OpenCode reuses your selected Chat Completions model. It keeps its conversations
@@ -358,3 +365,10 @@ panels and `/view simple` to return. The choice is saved for the next session.
 The filesystem and PostgreSQL remain sources of truth. Memory, indexes, Agent results,
 neuron state and project knowledge improve relevance and speed but cannot expand
 Target authority.
+
+## Release version
+
+Increment the LightHouse version for each published update. Keep
+`pyproject.toml`, `src/lighthouse/__init__.py`, the Windows installer helper
+URLs, and the matching release notes on the same version. Tag the tested
+release commit with that version.

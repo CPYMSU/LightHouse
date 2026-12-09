@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
+import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import sys
 import tarfile
@@ -24,6 +28,13 @@ _ASSETS = {
     ("linux", "x64"): ("opencode-linux-x64.tar.gz", "2f98ccdfaeb230b02cefc2088cf550bd35bc4e25118d1e4def4da953acd3e128"),
     ("linux", "arm64"): ("opencode-linux-arm64.tar.gz", "23ca0076a63c187405eb16a659cb4de319200b16d022915baa84fda5f759836c"),
 }
+# Executable hashes extracted from the Windows archives after verifying the pinned archive hashes above.
+_WINDOWS_EXECUTABLE_HASHES = {
+    "fd11c8b03af5d443ffea1173b4e991e91aedafcc34005d2580cc51fbe1a35ed6":
+        "931fb616e707942768234485c7acbf3d7789a087fee472d8763133f336bdab25",
+    "7345871b2d571c550822a097446b2e54d549e95156d77a9366a015e1384e194a":
+        "7de917f14eb575a20219d95125e2a0552f7ee1fbef4cfde84bcf3cc0e9fe0550",
+}
 
 
 class OpenCodeInstallError(RuntimeError):
@@ -35,6 +46,16 @@ def managed_opencode_path() -> Path:
     return lighthouse_home() / "engines" / "opencode" / OPENCODE_VERSION / binary
 
 
+def _has_digest(path: Path, expected: str) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as binary:
+            return hashlib.file_digest(binary, "sha256").hexdigest() == expected
+    except FileNotFoundError:
+        return False
+
+
 def install_opencode() -> Path:
     machine = platform.machine().lower()
     arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
@@ -43,7 +64,10 @@ def install_opencode() -> Path:
         raise OpenCodeInstallError(f"OpenCode {OPENCODE_VERSION} is not packaged for this platform")
     archive_name, expected = asset
     destination = managed_opencode_path()
+    executable_digest = _WINDOWS_EXECUTABLE_HASHES.get(expected)
     try:
+        if executable_digest and _has_digest(destination, executable_digest):
+            return destination
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".opencode-install-") as temporary:
             staging = Path(temporary)
@@ -76,8 +100,125 @@ def install_opencode() -> Path:
                             raise OpenCodeInstallError("The OpenCode executable could not be read")
                         with source:
                             shutil.copyfileobj(source, output)
+            if executable_digest and not _has_digest(binary, executable_digest):
+                raise OpenCodeInstallError("The OpenCode executable did not match the pinned SHA-256")
             binary.chmod(0o755)
             binary.replace(destination)
-    except (OSError, httpx.HTTPError, zipfile.BadZipFile, tarfile.TarError, KeyError) as exc:
-        raise OpenCodeInstallError(f"Could not install OpenCode {OPENCODE_VERSION}: {type(exc).__name__}") from None
+    except httpx.HTTPStatusError as exc:
+        raise OpenCodeInstallError(
+            f"GitHub returned HTTP {exc.response.status_code} while downloading OpenCode {OPENCODE_VERSION}"
+        ) from None
+    except httpx.HTTPError:
+        raise OpenCodeInstallError(f"Could not download OpenCode {OPENCODE_VERSION} from GitHub") from None
+    except (OSError, zipfile.BadZipFile, tarfile.TarError, KeyError):
+        raise OpenCodeInstallError(f"Could not extract or save the OpenCode {OPENCODE_VERSION} executable") from None
     return destination
+
+
+def _load_windows_config(path: Path) -> tuple[bytes, dict[str, object]]:
+    try:
+        content = path.read_bytes()
+        config = json.loads(content.decode("utf-8-sig"))
+    except (OSError, ValueError):
+        raise OpenCodeInstallError("Could not read the existing LightHouse configuration") from None
+    if not isinstance(config, dict):
+        raise OpenCodeInstallError("The existing LightHouse configuration must be a JSON object")
+    return content, config
+
+
+def _preserve_selection(config: dict[str, object], managed: Path) -> str | None:
+    selections = (config.get("basic_engine", "opencode"), os.environ.get("LIGHTHOUSE_BASIC_ENGINE") or "opencode")
+    if any(str(engine).strip().lower() != "opencode" for engine in selections):
+        return "Keeping the existing LightHouse engine selection."
+    for selected in (config.get("opencode_binary"), os.environ.get("LIGHTHOUSE_OPENCODE_BINARY")):
+        name = str(selected or "").strip()
+        if not name or name.lower() == "opencode":
+            continue
+        path = Path(name)
+        if (
+            path.name == managed.name and path.parent.parent == managed.parent.parent
+            and re.fullmatch(r"\d+\.\d+\.\d+", path.parent.name)
+        ):
+            continue
+        return "Keeping the existing custom OpenCode executable."
+    return None
+
+
+def _copy_config_acl(source: Path, temporary: Path) -> None:
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    dacl = 0x00000004  # DACL_SECURITY_INFORMATION
+    protected_dacl = 0x80000000  # PROTECTED_DACL_SECURITY_INFORMATION
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    get = security.GetFileSecurityW
+    get.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    get.restype = wintypes.BOOL
+    set_acl = security.SetFileSecurityW
+    set_acl.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
+    set_acl.restype = wintypes.BOOL
+    size = wintypes.DWORD()
+    get(str(source), dacl, None, 0, ctypes.byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    descriptor = ctypes.create_string_buffer(size.value)
+    if not get(str(source), dacl, descriptor, size, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_acl(str(temporary), dacl | protected_dacl, descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _save_windows_config(path: Path, previous: bytes, config: dict[str, object]) -> None:
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".opencode-config-") as directory:
+            temporary = Path(directory) / path.name
+            temporary.touch(mode=0o600, exist_ok=False)
+            _copy_config_acl(path, temporary)
+            temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if path.read_bytes() != previous:
+                raise OpenCodeInstallError("LightHouse configuration changed during setup. Run the installer again.")
+            temporary.replace(path)
+    except OSError:
+        raise OpenCodeInstallError("Could not save the LightHouse engine selection") from None
+
+
+def prepare_windows() -> str:
+    if sys.platform != "win32":
+        raise OpenCodeInstallError("This setup command is for the Windows installer")
+    config_value = os.environ.get("LIGHTHOUSE_CONFIG")
+    if not config_value or not os.environ.get("LIGHTHOUSE_HOME"):
+        raise OpenCodeInstallError("The Windows installer must provide LIGHTHOUSE_HOME and LIGHTHOUSE_CONFIG")
+    path = Path(config_value).expanduser().absolute()
+    _, config = _load_windows_config(path)
+    managed = managed_opencode_path()
+    keep = _preserve_selection(config, managed)
+    if keep is not None:
+        return keep
+    print(f"Preparing verified OpenCode {OPENCODE_VERSION} for LightHouse Basic mode.", flush=True)
+    binary = install_opencode()
+    before, config = _load_windows_config(path)
+    keep = _preserve_selection(config, managed)
+    if keep is not None:
+        return keep
+    selected = {"basic_engine": "opencode", "opencode_binary": str(binary)}
+    if any(config.get(key) != value for key, value in selected.items()):
+        _save_windows_config(path, before, {**config, **selected})
+    return f"OpenCode {OPENCODE_VERSION} verified and selected for LightHouse Basic mode."
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Prepare OpenCode during Windows installation")
+    parser.add_argument("--prepare-windows", action="store_true", required=True)
+    parser.parse_args(argv)
+    try:
+        print(prepare_windows())
+    except OpenCodeInstallError as exc:
+        print(f"OpenCode setup could not finish. {exc}.")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

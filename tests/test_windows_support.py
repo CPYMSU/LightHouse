@@ -229,6 +229,18 @@ def test_windows_application_core_never_starts_service_or_waits_for_health():
     assert 'set "PYTHONUTF8=1"' in script
 
 
+def test_windows_application_installs_opencode_before_starting_service():
+    bootstrap = Path("install-windows.ps1").read_text(encoding="utf-8")
+    core = Path("install-windows-core.ps1").read_text(encoding="utf-8")
+    engine_setup = "& $VenvPython -m lighthouse.opencode_install --prepare-windows"
+    registration = "from lighthouse.instances import ensure_default_instance"
+    assert "lh engine install" not in bootstrap
+    assert core.index("LightHouse package installation failed") < core.index(engine_setup) < core.index(registration)
+    setup_block = core[core.index(engine_setup):core.index(registration)]
+    assert "Write-Warning" in setup_block
+    assert "Fail " not in setup_block
+
+
 def test_windows_install_and_upgrade_start_with_database_disabled():
     script = Path("install-windows-core.ps1").read_text(encoding="utf-8")
     assert "$Config = Read-JsonConfig $ConfigFile" in script

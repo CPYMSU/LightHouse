@@ -6,7 +6,7 @@ from .models import Capability, ConfirmationMode, KernelMode, Risk
 PROJECT_FILE_WRITE_CAPABILITY = Capability(
     tool_name="system.file.write.v1",
     command="file write",
-    description="Atomically create or replace one UTF-8 file inside the local project root",
+    description="Atomically create or replace one UTF-8 file inside a local System target's allowed roots",
     kernel=KernelMode.SYSTEM,
     executor="project_file",
     operation="file_write",
@@ -22,7 +22,11 @@ PROJECT_FILE_WRITE_CAPABILITY = Capability(
         "建立網頁",
     ),
     arguments={
-        "path": {"type": "string", "required": True},
+        "path": {
+            "type": "string",
+            "required": True,
+            "description": "Workspace-relative path or absolute filesystem path within the allowed roots",
+        },
         "content": {"type": "string", "required": True},
         "overwrite": {"type": "boolean", "required": False},
     },
@@ -41,7 +45,11 @@ DIRECTORY_CREATE_CAPABILITY = Capability(
     writes=True,
     aliases=("mkdir", "create directory", "create folder", "建立目錄", "創建文件夾"),
     arguments={
-        "path": {"type": "string", "required": True},
+        "path": {
+            "type": "string",
+            "required": True,
+            "description": "Workspace-relative path or absolute filesystem path within the allowed roots",
+        },
         "parents": {"type": "boolean", "required": False},
     },
 )

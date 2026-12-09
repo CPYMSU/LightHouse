@@ -4,6 +4,7 @@ import queue
 from threading import Thread
 from typing import Any
 
+from lighthouse import __version__
 from lighthouse.codex_engine.app_server import CodexAppServerClient
 
 
@@ -43,6 +44,7 @@ def test_initialization_thread_and_turn_contract() -> None:
     client = CodexAppServerClient(transport=transport)
     initialized = client.start()
     assert initialized["platformFamily"] == "unix"
+    assert transport.sent[0]["params"]["clientInfo"]["version"] == __version__
     thread = client.thread_start(cwd="/tmp/project")
     turn = client.turn_start("thr_1", "Run tests")
     assert thread["thread"]["id"] == "thr_1"

@@ -1,14 +1,9 @@
 from __future__ import annotations
 
-import json
-import time
 from typing import Any
-
-import httpx
 
 from .agent_results import AgentBusStructuredProvider
 from .cognitive import CognitiveAgentDecision, parse_cognitive_decision
-from .provider import AgentProtocolError, _message_text, _strip_fence
 
 
 _REASONING_EFFORT = {
@@ -89,48 +84,12 @@ class IntensityAwareAgentBusProvider(AgentBusStructuredProvider):
         if reasoning_effort in {"low", "medium", "high"}:
             payload["reasoning_effort"] = reasoning_effort
 
-        last_error: Exception | None = None
-        response: httpx.Response | None = None
-        effort_fallback = False
-        for attempt in range(self.transport_retries + 2):
-            try:
-                response = self.client.post(self.endpoint, json=payload)
-                if (
-                    response.status_code in {400, 404, 422}
-                    and "reasoning_effort" in payload
-                    and not effort_fallback
-                ):
-                    payload.pop("reasoning_effort", None)
-                    effort_fallback = True
-                    usage_context["reasoning_effort_fallback"] = True
-                    continue
-                if response.status_code >= 500 and attempt < self.transport_retries:
-                    time.sleep(0.25 * (attempt + 1))
-                    continue
-                self._raise_for_model_error(response)
-                break
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                last_error = exc
-                if attempt >= self.transport_retries:
-                    raise
-                time.sleep(0.25 * (attempt + 1))
-        if response is None:
-            raise last_error or RuntimeError("model request failed before a response was received")
-        data = response.json()
-        try:
-            message = data["choices"][0]["message"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise AgentProtocolError("model response has no assistant message") from exc
-        raw_text = _message_text(message)
-        self._record_usage(
-            data.get("usage") if isinstance(data, dict) else None,
-            system_prompt=system_prompt,
-            user_content=user_content,
-            output_text=raw_text,
-            usage_context=usage_context,
+        response = self._request_completion(payload)
+        if response.status_code in {400, 404, 422} and "reasoning_effort" in payload:
+            payload.pop("reasoning_effort")
+            usage_context["reasoning_effort_fallback"] = True
+            response = self._request_completion(payload)
+        self._raise_for_model_error(response)
+        return self._decode_completion(
+            response, system_prompt=system_prompt, user_content=user_content, usage_context=usage_context,
         )
-        text = _strip_fence(raw_text)
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise AgentProtocolError("model response is not valid JSON") from exc

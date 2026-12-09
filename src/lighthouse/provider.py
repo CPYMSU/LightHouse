@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+import ssl
 import time
 from typing import Any, Callable, Protocol
 
@@ -14,6 +15,10 @@ class ModelNotConfiguredError(RuntimeError):
 
 
 class AgentProtocolError(RuntimeError):
+    pass
+
+
+class ModelConnectionError(RuntimeError):
     pass
 
 
@@ -262,23 +267,40 @@ class OpenAICompatibleProvider:
         }
         if self.json_mode:
             payload["response_format"] = {"type": "json_object"}
-        last_error: Exception | None = None
-        response: httpx.Response | None = None
+        response = self._request_completion(payload)
+        self._raise_for_model_error(response)
+        return self._decode_completion(
+            response, system_prompt=system_prompt, user_content=user_content, usage_context=usage_context or {},
+        )
+
+    def _request_completion(self, payload: dict[str, Any]) -> httpx.Response:
         for attempt in range(self.transport_retries + 1):
             try:
                 response = self.client.post(self.endpoint, json=payload)
-                if response.status_code >= 500 and attempt < self.transport_retries:
-                    time.sleep(0.25 * (attempt + 1))
-                    continue
-                self._raise_for_model_error(response)
-                break
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                last_error = exc
+            except (httpx.TransportError, ssl.SSLError) as exc:
+                certificate_failure = isinstance(exc, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(exc)
+                if certificate_failure:
+                    raise ModelConnectionError("Could not verify the HTTPS certificate for the model provider.") from exc
                 if attempt >= self.transport_retries:
-                    raise
-                time.sleep(0.25 * (attempt + 1))
-        if response is None:
-            raise last_error or RuntimeError("model request failed before a response was received")
+                    attempts = attempt + 1
+                    timing = "one attempt" if attempts == 1 else f"{attempts} attempts"
+                    raise ModelConnectionError(
+                        f"The connection to the model provider was interrupted after {timing}. Try the task again."
+                    ) from exc
+            else:
+                if response.status_code < 500 or attempt >= self.transport_retries:
+                    return response
+            time.sleep(0.25 * (attempt + 1))
+        raise ModelConnectionError("The model provider did not return a response.")
+
+    def _decode_completion(
+        self,
+        response: httpx.Response,
+        *,
+        system_prompt: str,
+        user_content: str,
+        usage_context: dict[str, Any],
+    ) -> Any:
         data = response.json()
         try:
             message = data["choices"][0]["message"]
@@ -290,7 +312,7 @@ class OpenAICompatibleProvider:
             system_prompt=system_prompt,
             user_content=user_content,
             output_text=raw_text,
-            usage_context=usage_context or {},
+            usage_context=usage_context,
         )
         text = _strip_fence(raw_text)
         try:

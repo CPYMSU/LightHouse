@@ -359,7 +359,7 @@ def build_brain(settings: Settings, kernel: OperationKernel) -> AgentRuntime:
             json_mode=settings.model_json_mode,
             max_state_chars=settings.model_max_state_chars,
             usage_recorder=usage_store.record if usage_store is not None else None,
-            transport_retries=1,
+            transport_retries=2,
         )
     else:
         provider = DisabledProvider()

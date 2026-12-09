@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PureWindowsPath
+import stat
 import tempfile
 from typing import Any
 
@@ -10,6 +11,7 @@ from ..models import Capability, ExecutionResult, Target
 
 
 _MAX_CONTENT_BYTES = 2_000_000
+_REPARSE_NAME_SURROGATE = 0x20000000
 
 
 class ProjectFileExecutor:
@@ -30,21 +32,18 @@ class ProjectFileExecutor:
         raise ValueError(f"unsupported project file operation: {capability.operation}")
 
     def _file_write(self, target: Target, arguments: dict[str, Any]) -> ExecutionResult:
-        relative = self._relative_path(arguments.get("path"))
         content = str(arguments.get("content") if arguments.get("content") is not None else "")
         encoded = content.encode("utf-8")
         if len(encoded) > _MAX_CONTENT_BYTES:
             raise ValueError("file content exceeds the 2 MB limit")
 
-        cwd, destination, roots = self._resolve_destination(target, relative)
+        cwd, destination, roots = self._resolve_destination(target, arguments.get("path"))
         parent = destination.parent
-        if not any(parent == root or root in parent.parents for root in roots):
-            raise PermissionError("file path is outside the target's allowed roots")
-        if not parent.exists() or not parent.is_dir() or parent.is_symlink():
+        self._require_allowed(parent, roots)
+        self._reject_redirects(destination)
+        self._require_allowed(destination.resolve().parent, roots)
+        if not parent.is_dir():
             raise FileNotFoundError("destination parent directory must be an existing regular directory")
-        self._reject_symlink_chain(cwd, parent)
-        if destination.exists() and destination.is_symlink():
-            raise PermissionError("refusing to replace a symbolic link")
         existed = destination.exists()
         overwrite = bool(arguments.get("overwrite", False))
         if existed and not overwrite:
@@ -58,7 +57,15 @@ class ProjectFileExecutor:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(temporary_name, 0o644)
-            os.replace(temporary_name, destination)
+            self._reject_redirects(destination)
+            self._require_allowed(destination.resolve().parent, roots)
+            if overwrite:
+                os.replace(temporary_name, destination)
+            elif os.name == "nt":
+                os.rename(temporary_name, destination)
+            else:
+                # POSIX rename replaces an existing file. Link publishes the completed file without replacing it.
+                os.link(temporary_name, destination)
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
@@ -69,7 +76,7 @@ class ProjectFileExecutor:
 
         result = {
             "path": str(destination),
-            "relative_path": relative,
+            "relative_path": _workspace_relative(cwd, destination),
             "bytes": len(encoded),
             "sha256": hashlib.sha256(encoded).hexdigest(),
             "created": not existed,
@@ -78,23 +85,25 @@ class ProjectFileExecutor:
         return ExecutionResult(ok=True, result=result, exit_code=0)
 
     def _directory_create(self, target: Target, arguments: dict[str, Any]) -> ExecutionResult:
-        relative = self._relative_path(arguments.get("path"))
-        cwd, destination, roots = self._resolve_destination(target, relative)
-        if not any(destination == root or root in destination.parents for root in roots):
-            raise PermissionError("directory path is outside the target's allowed roots")
-        self._reject_symlink_chain(cwd, destination.parent)
-        if destination.exists() and destination.is_symlink():
-            raise PermissionError("refusing to use a symbolic-link directory")
+        cwd, destination, roots = self._resolve_destination(target, arguments.get("path"))
+        self._require_allowed(destination, roots)
+        self._reject_redirects(destination)
+        self._require_allowed(destination.resolve(), roots)
         if destination.exists() and not destination.is_dir():
             raise FileExistsError("destination exists and is not a directory")
         existed = destination.exists()
         parents = bool(arguments.get("parents", True))
+        if parents:
+            ancestor = destination.parent
+            while not ancestor.exists():
+                self._require_allowed(ancestor, roots)
+                ancestor = ancestor.parent
         destination.mkdir(parents=parents, exist_ok=True)
         return ExecutionResult(
             ok=True,
             result={
                 "path": str(destination),
-                "relative_path": relative,
+                "relative_path": _workspace_relative(cwd, destination),
                 "created": not existed,
                 "already_existed": existed,
             },
@@ -102,30 +111,52 @@ class ProjectFileExecutor:
         )
 
     @staticmethod
-    def _resolve_destination(target: Target, relative: str) -> tuple[Path, Path, list[Path]]:
+    def _resolve_destination(target: Target, value: Any) -> tuple[Path, Path, list[Path]]:
+        path_text = str(value or "").replace("\\", "/")
+        text = path_text.strip()
+        if not text or "\x00" in path_text:
+            raise ValueError("path must be a non-empty filesystem path")
+        if ".." in text.split("/"):
+            raise ValueError("path may not contain parent segments")
+        path = Path(text)
+        if os.name == "nt":
+            if path_text.endswith(" ") or any(ord(char) < 32 for char in path_text):
+                raise ValueError("path contains a reserved Windows filename or stream")
+            if text.startswith(("//?/", "//./")) or (path.anchor and not path.is_absolute()):
+                raise ValueError("path must be workspace-relative or fully qualified on Windows")
+            parts = path.parts[1:] if path.anchor else path.parts
+            if any(
+                part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+                or any(char in '<>:"|?*' for char in part)
+                for part in parts
+            ):
+                raise ValueError("path contains a reserved Windows filename or stream")
+        elif len(text) >= 2 and text[0].isascii() and text[0].isalpha() and text[1] == ":":
+            raise ValueError("Windows drive paths require a Windows System target")
+
         cwd = Path(str(target.config.get("default_cwd") or "/")).expanduser().resolve()
-        destination = cwd.joinpath(*PurePosixPath(relative).parts)
-        roots = [Path(str(item)).expanduser().resolve() for item in (target.config.get("allowed_roots") or [cwd])]
+        destination = path if path.is_absolute() else cwd / path
+        roots = [Path(str(item)).expanduser().resolve() for item in target.config.get("allowed_roots") or [cwd]]
         return cwd, destination, roots
 
     @staticmethod
-    def _reject_symlink_chain(cwd: Path, destination_parent: Path) -> None:
-        try:
-            relative = destination_parent.relative_to(cwd)
-        except ValueError:
-            return
-        current = cwd
-        for part in relative.parts:
-            current = current / part
-            if current.exists() and current.is_symlink():
-                raise PermissionError("directory path may not traverse a symbolic link")
+    def _require_allowed(path: Path, roots: list[Path]) -> None:
+        if not any(path.is_relative_to(root) for root in roots):
+            raise PermissionError("path is outside the target's allowed roots")
 
     @staticmethod
-    def _relative_path(value: Any) -> str:
-        text = str(value or "").strip().replace("\\", "/")
-        if not text or text.startswith("/") or "\x00" in text:
-            raise ValueError("path must be a non-empty relative project path")
-        parts = PurePosixPath(text).parts
-        if any(part in {"", ".", ".."} for part in parts):
-            raise ValueError("path may not contain dot or parent segments")
-        return "/".join(parts)
+    def _reject_redirects(path: Path) -> None:
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return
+            # Name-surrogate reparse points redirect lookup. Cloud placeholders do not.
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) & _REPARSE_NAME_SURROGATE:
+                raise PermissionError("path may not traverse a symbolic link or junction")
+
+
+def _workspace_relative(cwd: Path, path: Path) -> str | None:
+    return path.relative_to(cwd).as_posix() if path.is_relative_to(cwd) else None
